@@ -1,0 +1,46 @@
+# Open Games
+
+An open-source, **0%-developer-cut** Steam replacement built end-to-end in [Blood](https://blood-lang.org).
+
+## Core Tenets
+
+- **0% profit taken from game developers** on game sales.
+- **Any build size, DRM or DRM-free:** Content-addressed chunking + Zstandard compression + zero-egress object storage (Cloudflare R2) + optional P2P WebSeed.
+- **Post-quantum security by default:** Audited OpenSSL (`ML-DSA-65` signatures, `X25519MLKEM768` hybrid KEM, `AES-256-GCM` chunk AEAD) isolated behind Blood's typed capability system (`pqcrypto.Crypto`).
+- **Pluggable direct-to-dev payments (Model B first):** Decoupled entitlement protocol supporting Free/PWYW, Redeem Keys, and developer-owned payment webhooks (with optional platform MoR pluggable later).
+- **Discord-first community:** Verified-owner role sync and automated release announcements while keeping platform overhead minimal.
+- **Cross-platform native & web:** Single All-Blood workspace targeting Windows, macOS, Linux (Steam Deck), and web.
+
+## Workspace Layout
+
+- [`pkg/pqcrypto`](pkg/pqcrypto) — Post-quantum cryptography service (`ML-DSA-65`, `X25519MLKEM768`, `AES-256-GCM`, `SHA-256`, CSPRNG) backed by audited OpenSSL over C FFI.
+- [`pkg/core`](pkg/core) — Shared domain models, game listings, and PQ-signed entitlement tickets.
+- [`pkg/depot`](pkg/depot) — FastCDC content-defined chunker, Zstandard packer, `binfmt` PE/ELF/Mach-O binary inspector, DRM (`X25519MLKEM768` + `AES-256-GCM`) & DRM-free engine, `ML-DSA-65` manifest signing, and delta patcher.
+- [`apps/cli`](apps/cli) — `og` developer & power-user CLI (`keygen`, `inspect`, `push`, `install`, `verify`).
+- [`apps/server`](apps/server) — All-Blood HTTP API, SQLite/PostgreSQL storage, and entitlement engine.
+- [`apps/launcher`](apps/launcher) — Native GPU desktop launcher built with Blood `pkg/ui`.
+
+## Development
+
+Requires Blood `0.0.22+` and OpenSSL `3.5+` (or `4.x`).
+
+```sh
+blood pkg lock
+blood check
+blood test
+blood build cli.main -o target/og
+```
+
+### Quick CLI Demo
+
+```sh
+./target/og keygen --out ./keys
+./target/og inspect ./my-game-build
+./target/og push ./my-game-build --store ./store --game my-game --version 1.0.0 --key ./keys/publisher.mldsa65.key
+./target/og install ./installed --store ./store --game my-game --pub-key ./keys/publisher.mldsa65.pub
+./target/og verify ./installed --store ./store --game my-game --pub-key ./keys/publisher.mldsa65.pub
+```
+
+## License
+
+[MIT](LICENSE)

@@ -1,0 +1,66 @@
+namespace core;
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum DrmMode {
+    DrmFree
+    PlatformLicense
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum PaymentRail {
+    FreeOrPwyw
+    RedeemKey
+    ExternalWebhook
+}
+
+@derive(std.Json)
+pub struct GameListing {
+    pub slug: str
+    pub title: str
+    pub developer: str
+    pub drm: DrmMode
+    pub price_cents: u64
+    pub discord_invite: str
+}
+
+@derive(std.Json)
+pub struct EntitlementTicket {
+    pub game_slug: str
+    pub user_id: str
+    pub rail: PaymentRail
+    pub issued_at_unix: u64
+    pub active: bool
+}
+
+pub fn sign_entitlement(secret_key: [u8], ticket: EntitlementTicket) -> Vec<u8>
+    needs { pqcrypto.Crypto }
+    fails { pqcrypto.CryptoError }
+{
+    let payload = std.json.encode(ticket)
+    let bytes = std.bytes.of_str(payload)
+    pqcrypto.Crypto.mldsa65_sign(secret_key, bytes.view_of())?
+}
+
+pub fn verify_entitlement(public_key: [u8], ticket: EntitlementTicket, sig: [u8]) -> bool
+    needs { pqcrypto.Crypto }
+    fails { pqcrypto.CryptoError }
+{
+    let payload = std.json.encode(ticket)
+    let bytes = std.bytes.of_str(payload)
+    pqcrypto.Crypto.mldsa65_verify(public_key, bytes.view_of(), sig)?
+}
+
+test "pq-signed entitlement roundtrip" {
+    provide { pqcrypto.Native, pqcrypto.OpenSsl } {
+        let kp = pqcrypto.Crypto.mldsa65_keygen()?
+        let ticket = EntitlementTicket {
+            game_slug: "starfall-zero"
+            user_id: "usr_01"
+            rail: PaymentRail.ExternalWebhook
+            issued_at_unix: 1798128000u64
+            active: true
+        }
+        let sig = sign_entitlement(kp.secret_key.view_of(), ticket)?
+        assert verify_entitlement(kp.public_key.view_of(), ticket, sig.view_of())?
+    }
+}

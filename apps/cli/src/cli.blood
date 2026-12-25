@@ -1,0 +1,339 @@
+namespace cli;
+
+fn out_line(s: str) needs { std.sys.Stdio } {
+    let bytes = std.bytes.of_str("${s}\n")
+    try { std.sys.Stdio.write_out(bytes.view_of())? } catch { _ => {} }
+}
+
+fn err_line(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+fn print_usage() needs { std.sys.Stdio } {
+    out_line("og — Open Games CLI (0% developer cut · Post-Quantum Depot Engine)")
+    out_line("")
+    out_line("Usage:")
+    out_line("  og keygen [--out DIR]")
+    out_line("      Generate ML-DSA-65 publisher signing keypair + X25519MLKEM768 DRM keypair.")
+    out_line("")
+    out_line("  og inspect <dir>")
+    out_line("      Inspect a game build directory (size, FastCDC chunks, PE/ELF/Mach-O binaries).")
+    out_line("")
+    out_line("  og push <dir> --store <path> --game <slug> --version <ver> --key <priv.hex>")
+    out_line("          [--channel main] [--drm --kem-pub <pub.hex>]")
+    out_line("      Pack, deduplicate, PQ-sign, and publish a game build to a depot store.")
+    out_line("")
+    out_line("  og install <target_dir> --store <path> --game <slug> --pub-key <pub.hex>")
+    out_line("             [--version latest] [--channel main] [--kem-key <priv.hex>]")
+    out_line("      Verify ML-DSA-65 signature and install or delta-update a game build.")
+    out_line("")
+    out_line("  og verify <target_dir> --store <path> --game <slug> --pub-key <pub.hex>")
+    out_line("            [--version latest] [--channel main]")
+    out_line("      Verify manifest ML-DSA-65 signature and SHA-256 integrity of all installed files.")
+}
+
+fn find_flag(args: [str], name: str) -> Option<str> {
+    let i: u64 = 0
+    while i + 1u64 < args.len() {
+        if args[i] == name {
+            return .Some(args[i + 1u64].clone())
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+fn has_flag(args: [str], name: str) -> bool {
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == name { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+fn read_hex_key(path: str) -> Vec<u8> needs { std.sys.Fs } fails { depot.DepotError } {
+    let txt = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        _ => fail depot.DepotError { msg: "failed to read key file: ${path}" }
+    }
+    try {
+        pqcrypto.hex_decode(txt.trim())?
+    } catch {
+        _ => fail depot.DepotError { msg: "invalid hex key file: ${path}" }
+    }
+}
+
+fn cmd_keygen(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, pqcrypto.Crypto } {
+    let out_dir = find_flag(args, "--out") ?? "."
+    let rc = try {
+        std.sys.Fs.make_dir_all(out_dir)?
+        let sig_kp = pqcrypto.Crypto.mldsa65_keygen()?
+        let kem_kp = pqcrypto.Crypto.hybrid_kem_keygen()?
+
+        let sig_pub_path = std.path.join(out_dir, "publisher.mldsa65.pub")
+        let sig_key_path = std.path.join(out_dir, "publisher.mldsa65.key")
+        let kem_pub_path = std.path.join(out_dir, "drm.x25519mlkem768.pub")
+        let kem_key_path = std.path.join(out_dir, "drm.x25519mlkem768.key")
+
+        let sig_pub_hex = std.bytes.of_str(pqcrypto.hex_encode(sig_kp.public_key.view_of()))
+        let sig_key_hex = std.bytes.of_str(pqcrypto.hex_encode(sig_kp.secret_key.view_of()))
+        let kem_pub_hex = std.bytes.of_str(pqcrypto.hex_encode(kem_kp.public_key.view_of()))
+        let kem_key_hex = std.bytes.of_str(pqcrypto.hex_encode(kem_kp.secret_key.view_of()))
+
+        std.sys.Fs.write_atomic(sig_pub_path, sig_pub_hex.view_of())?
+        std.sys.Fs.write_atomic(sig_key_path, sig_key_hex.view_of())?
+        std.sys.Fs.write_atomic(kem_pub_path, kem_pub_hex.view_of())?
+        std.sys.Fs.write_atomic(kem_key_path, kem_key_hex.view_of())?
+
+        out_line("Generated Open Games post-quantum keypairs in ${out_dir}:")
+        out_line("  ML-DSA-65 public:         ${sig_pub_path} (${sig_kp.public_key.len()} bytes)")
+        out_line("  ML-DSA-65 private:        ${sig_key_path} (${sig_kp.secret_key.len()} bytes)")
+        out_line("  X25519MLKEM768 public:    ${kem_pub_path} (${kem_kp.public_key.len()} bytes)")
+        out_line("  X25519MLKEM768 private:   ${kem_key_path} (${kem_kp.secret_key.len()} bytes)")
+        0u8
+    } catch {
+        std.sys.IoError { .. } => {
+            err_line("error: filesystem I/O failed while writing keys")
+            1u8
+        }
+        pqcrypto.CryptoError { .. } => {
+            err_line("error: OpenSSL post-quantum key generation failed")
+            1u8
+        }
+    }
+    rc
+}
+
+fn cmd_inspect(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 2u64 {
+        err_line("error: usage: og inspect <dir>")
+        return 2u8
+    }
+    let dir = args[1u64].clone()
+    let rep = try {
+        depot.inspect_dir(dir, depot.ChunkConfig {})?
+    } catch {
+        depot.DepotError { msg } => {
+            err_line("error: ${msg}")
+            return 1u8
+        }
+    }
+    out_line("Inspect: ${dir}")
+    out_line("  Files:    ${rep.total_files}")
+    out_line("  Bytes:    ${rep.total_bytes}")
+    out_line("  Chunks:   ${rep.total_chunks} (FastCDC)")
+    out_line("  Binaries: ${rep.binaries.len()}")
+    for b in rep.binaries {
+        out_line("    - ${b.rel_path} [${b.format}, ${b.size} bytes]")
+    }
+    0u8
+}
+
+fn cmd_push(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, pqcrypto.Crypto } {
+    if args.len() < 2u64 {
+        err_line("error: usage: og push <dir> --store <path> --game <slug> --version <ver> --key <priv.hex>")
+        return 2u8
+    }
+    let src_dir = args[1u64].clone()
+    let store_dir = match find_flag(args, "--store") {
+        .Some(v) => v,
+        .None => { err_line("error: missing --store <path>"); return 2u8 }
+    }
+    let game = match find_flag(args, "--game") {
+        .Some(v) => v,
+        .None => { err_line("error: missing --game <slug>"); return 2u8 }
+    }
+    let version = match find_flag(args, "--version") {
+        .Some(v) => v,
+        .None => { err_line("error: missing --version <ver>"); return 2u8 }
+    }
+    let key_path = match find_flag(args, "--key") {
+        .Some(v) => v,
+        .None => { err_line("error: missing --key <publisher.mldsa65.key>"); return 2u8 }
+    }
+    let channel = find_flag(args, "--channel") ?? "main"
+    let is_drm = has_flag(args, "--drm")
+    let kem_pub_path = find_flag(args, "--kem-pub")
+
+    let sk = try {
+        read_hex_key(key_path)?
+    } catch {
+        depot.DepotError { msg } => { err_line("error: ${msg}"); return 1u8 }
+    }
+
+    let kem_pk_opt: Option<Vec<u8>> = if is_drm {
+        let p = match kem_pub_path {
+            .Some(v) => v,
+            .None => { err_line("error: --drm requires --kem-pub <drm.x25519mlkem768.pub>"); return 2u8 }
+        }
+        let pk = try {
+            read_hex_key(p)?
+        } catch {
+            depot.DepotError { msg } => { err_line("error: ${msg}"); return 1u8 }
+        }
+        .Some(move pk)
+    } else {
+        .None
+    }
+
+    let drm_mode = if is_drm { core.DrmMode.PlatformLicense } else { core.DrmMode.DrmFree }
+    let spec = depot.PushSpec {
+        game_slug: game.clone()
+        channel: channel.clone()
+        version: version.clone()
+        drm: drm_mode
+    }
+
+    provide { depot.LocalFsStore(store_dir) } {
+        let kem_view: Option<view Vec<u8>> = match kem_pk_opt {
+            .Some(ref_pk) => .Some(ref_pk),
+            .None => .None,
+        }
+        let rep = try {
+            depot.pack_and_push(src_dir, spec, sk.view_of(), kem_view)?
+        } catch {
+            depot.DepotError { msg } => { err_line("error: ${msg}"); return 1u8 }
+        }
+        let mode_label = if is_drm { "PlatformLicense (X25519MLKEM768 + AES-256-GCM)" } else { "DRM-Free" }
+        out_line("Published ${game}@${version} [${channel}]")
+        out_line("  Mode:      ${mode_label}")
+        out_line("  Signed:    ML-DSA-65")
+        out_line("  Files:     ${rep.files_packed} (${rep.detected_binaries} native binaries detected)")
+        out_line("  Chunks:    ${rep.total_chunks} total (${rep.uploaded_chunks} uploaded, ${rep.deduped_chunks} deduped)")
+        out_line("  Raw size:  ${rep.total_raw_bytes} bytes")
+        out_line("  Uploaded:  ${rep.uploaded_stored_bytes} bytes")
+        0u8
+    }
+}
+
+fn cmd_install(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, pqcrypto.Crypto } {
+    if args.len() < 2u64 {
+        err_line("error: usage: og install <target_dir> --store <path> --game <slug> --pub-key <pub.hex>")
+        return 2u8
+    }
+    let target_dir = args[1u64].clone()
+    let store_dir = match find_flag(args, "--store") {
+        .Some(v) => v,
+        .None => { err_line("error: missing --store <path>"); return 2u8 }
+    }
+    let game = match find_flag(args, "--game") {
+        .Some(v) => v,
+        .None => { err_line("error: missing --game <slug>"); return 2u8 }
+    }
+    let pub_key_path = match find_flag(args, "--pub-key") {
+        .Some(v) => v,
+        .None => { err_line("error: missing --pub-key <publisher.mldsa65.pub>"); return 2u8 }
+    }
+    let version = find_flag(args, "--version") ?? "latest"
+    let channel = find_flag(args, "--channel") ?? "main"
+    let kem_key_path = find_flag(args, "--kem-key")
+
+    let pk = try {
+        read_hex_key(pub_key_path)?
+    } catch {
+        depot.DepotError { msg } => { err_line("error: ${msg}"); return 1u8 }
+    }
+
+    let kem_sk_opt: Option<Vec<u8>> = match kem_key_path {
+        .Some(p) => {
+            let sk = try {
+                read_hex_key(p)?
+            } catch {
+                depot.DepotError { msg } => { err_line("error: ${msg}"); return 1u8 }
+            }
+            .Some(move sk)
+        }
+        .None => .None,
+    }
+
+    provide { depot.LocalFsStore(store_dir) } {
+        let kem_view: Option<view Vec<u8>> = match kem_sk_opt {
+            .Some(ref_sk) => .Some(ref_sk),
+            .None => .None,
+        }
+        let rep = try {
+            depot.install_or_update(target_dir, game, channel, version, pk.view_of(), kem_view)?
+        } catch {
+            depot.DepotError { msg } => { err_line("error: ${msg}"); return 1u8 }
+        }
+        out_line("Installed ${game}@${version} [${channel}] -> ${target_dir}")
+        out_line("  Signature:  ML-DSA-65 verified")
+        out_line("  Files:      ${rep.files_written} written, ${rep.files_unchanged} unchanged, ${rep.files_removed} pruned")
+        out_line("  Transfer:   ${rep.chunks_fetched} chunks fetched (${rep.bytes_downloaded} bytes downloaded, ${rep.bytes_reused} bytes reused)")
+        0u8
+    }
+}
+
+fn cmd_verify(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, pqcrypto.Crypto } {
+    if args.len() < 2u64 {
+        err_line("error: usage: og verify <target_dir> --store <path> --game <slug> --pub-key <pub.hex>")
+        return 2u8
+    }
+    let target_dir = args[1u64].clone()
+    let store_dir = match find_flag(args, "--store") {
+        .Some(v) => v,
+        .None => { err_line("error: missing --store <path>"); return 2u8 }
+    }
+    let game = match find_flag(args, "--game") {
+        .Some(v) => v,
+        .None => { err_line("error: missing --game <slug>"); return 2u8 }
+    }
+    let pub_key_path = match find_flag(args, "--pub-key") {
+        .Some(v) => v,
+        .None => { err_line("error: missing --pub-key <publisher.mldsa65.pub>"); return 2u8 }
+    }
+    let version = find_flag(args, "--version") ?? "latest"
+    let channel = find_flag(args, "--channel") ?? "main"
+
+    let pk = try {
+        read_hex_key(pub_key_path)?
+    } catch {
+        depot.DepotError { msg } => { err_line("error: ${msg}"); return 1u8 }
+    }
+
+    provide { depot.LocalFsStore(store_dir) } {
+        let rep = try {
+            depot.verify_install(target_dir, game, channel, version, pk.view_of())?
+        } catch {
+            depot.DepotError { msg } => { err_line("error: ${msg}"); return 1u8 }
+        }
+        if rep.ok {
+            out_line("OK: ${game}@${version} verified (${rep.files_ok} files intact, ML-DSA-65 signature valid)")
+            0u8
+        } else {
+            err_line("FAILED: ${rep.files_ok} ok, ${rep.files_corrupted} corrupted, ${rep.files_missing} missing")
+            1u8
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, pqcrypto.Native, pqcrypto.OpenSsl } {
+        let args = std.os.args()
+        if args.len() == 0u64 {
+            print_usage()
+            return 0u8
+        }
+        let cmd = args[0u64].clone()
+        if cmd == "help" || cmd == "--help" || cmd == "-h" {
+            print_usage()
+            0u8
+        } else if cmd == "keygen" {
+            cmd_keygen(args.view_of())
+        } else if cmd == "inspect" {
+            cmd_inspect(args.view_of())
+        } else if cmd == "push" {
+            cmd_push(args.view_of())
+        } else if cmd == "install" {
+            cmd_install(args.view_of())
+        } else if cmd == "verify" {
+            cmd_verify(args.view_of())
+        } else {
+            err_line("error: unknown command '${cmd}'")
+            print_usage()
+            2u8
+        }
+    }
+}

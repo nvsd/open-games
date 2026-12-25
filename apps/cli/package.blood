@@ -1,0 +1,9 @@
+Package {
+    name: "cli"
+    entry: "cli.main"
+    deps: [
+        Dep { name: "core", allow_ffi: true }
+        Dep { name: "pqcrypto", allow_ffi: true }
+        Dep { name: "depot", allow_ffi: true }
+    ]
+}

@@ -1,0 +1,97 @@
+namespace depot;
+
+@derive(Copy, Eq, Show)
+pub struct ChunkConfig {
+    pub min_size: u64 = 16384u64
+    pub avg_size: u64 = 65536u64
+    pub max_size: u64 = 262144u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct ChunkSpan {
+    pub offset: u64
+    pub len: u64
+}
+
+/// Deterministic 64-bit SplitMix64 mixing function for FastCDC Gear byte hash.
+@overflow(wrap)
+fn gear_word(b: u8) -> u64 {
+    let x: u64 = (b.to_u64() + 1u64) * 0x9e3779b97f4a7c15u64
+    let y: u64 = (x ^ (x >> 30u64)) * 0xbf58476d1ce4e5b9u64
+    let z: u64 = (y ^ (y >> 27u64)) * 0x94d049bb133111ebu64
+    z ^ (z >> 31u64)
+}
+
+/// Build a bitmask with `bits` low-order 1s for FastCDC cut-point matching.
+fn low_mask(bits: u64) -> u64 {
+    if bits == 0u64 { return 0u64 }
+    if bits >= 64u64 { return 0xffffffffffffffffu64 }
+    (1u64 << bits) - 1u64
+}
+
+fn log2_floor(n: u64) -> u64 {
+    let v = n
+    let bits: u64 = 0
+    while v > 1u64 {
+        v = v >> 1u64
+        bits = bits + 1u64
+    }
+    bits
+}
+
+/// Normalized FastCDC cut-point finder over `data[start..data.len()]`.
+/// Uses a stricter mask before `avg_size` and a looser mask after `avg_size`
+/// so chunk sizes cluster tightly around `avg_size` while keeping cut points
+/// content-defined across arbitrary insertions and deletions.
+@overflow(wrap)
+fn find_cut(data: [u8], start: u64, cfg: ChunkConfig) -> u64 {
+    let remaining = data.len() - start
+    if remaining <= cfg.min_size {
+        return data.len()
+    }
+
+    let max_len = if remaining < cfg.max_size { remaining } else { cfg.max_size }
+    let normal_len = if remaining < cfg.avg_size { remaining } else { cfg.avg_size }
+
+    let avg_bits = log2_floor(cfg.avg_size)
+    let mask_s = low_mask(if avg_bits + 1u64 < 63u64 { avg_bits + 1u64 } else { 62u64 })
+    let mask_l = low_mask(if avg_bits > 1u64 { avg_bits - 1u64 } else { 1u64 })
+
+    let fp: u64 = 0u64
+    let i: u64 = cfg.min_size
+
+    while i < normal_len {
+        fp = (fp << 1u64) + gear_word(data[start + i])
+        if (fp & mask_s) == 0u64 {
+            return start + i + 1u64
+        }
+        i = i + 1u64
+    }
+
+    while i < max_len {
+        fp = (fp << 1u64) + gear_word(data[start + i])
+        if (fp & mask_l) == 0u64 {
+            return start + i + 1u64
+        }
+        i = i + 1u64
+    }
+
+    start + max_len
+}
+
+/// Split an arbitrary byte buffer into content-defined FastCDC chunks.
+pub fn chunk_bytes(data: [u8], cfg: ChunkConfig) -> Vec<ChunkSpan> {
+    let spans = Vec.new<ChunkSpan>()
+    let total = data.len()
+    if total == 0u64 {
+        return spans
+    }
+    let pos: u64 = 0u64
+    while pos < total {
+        let end = find_cut(data, pos, cfg)
+        let len = end - pos
+        spans.push(ChunkSpan { offset: pos, len: len })
+        pos = end
+    }
+    spans
+}

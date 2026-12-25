@@ -1,0 +1,6 @@
+Package {
+    name: "core"
+    deps: [
+        Dep { name: "pqcrypto", allow_ffi: true }
+    ]
+}

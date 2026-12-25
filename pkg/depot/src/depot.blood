@@ -1,0 +1,825 @@
+namespace depot;
+
+pub struct DepotError {
+    pub msg: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ChunkRef {
+    pub plain_sha256: str
+    pub stored_id: str
+    pub raw_len: u64
+    pub stored_len: u64
+    pub compressed: bool
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FileEntry {
+    pub rel_path: str
+    pub size: u64
+    pub file_sha256: str
+    pub binary_format: str
+    pub executable: bool
+    pub chunks: Vec<ChunkRef>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DrmEnvelope {
+    pub kem_alg: str
+    pub kem_ciphertext_hex: str
+    pub salt_hex: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DepotManifest {
+    pub schema_version: u64
+    pub game_slug: str
+    pub channel: str
+    pub version: str
+    pub drm: core.DrmMode
+    pub total_raw_bytes: u64
+    pub total_stored_bytes: u64
+    pub drm_envelope: Option<DrmEnvelope>
+    pub files: Vec<FileEntry>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SignedManifest {
+    pub sig_alg: str
+    pub manifest_json: str
+    pub signature_hex: str
+}
+
+pub struct PushSpec {
+    pub game_slug: str
+    pub channel: str
+    pub version: str
+    pub drm: core.DrmMode
+    pub chunk_cfg: ChunkConfig = ChunkConfig {}
+}
+
+@derive(Eq, Show)
+pub struct PushReport {
+    pub files_packed: u64
+    pub total_chunks: u64
+    pub uploaded_chunks: u64
+    pub deduped_chunks: u64
+    pub total_raw_bytes: u64
+    pub uploaded_stored_bytes: u64
+    pub detected_binaries: u64
+}
+
+@derive(Eq, Show)
+pub struct InstallReport {
+    pub files_written: u64
+    pub files_unchanged: u64
+    pub files_removed: u64
+    pub chunks_fetched: u64
+    pub bytes_downloaded: u64
+    pub bytes_reused: u64
+}
+
+@derive(Eq, Show)
+pub struct VerifyReport {
+    pub ok: bool
+    pub files_ok: u64
+    pub files_corrupted: u64
+    pub files_missing: u64
+}
+
+@derive(Eq, Show)
+pub struct BinarySummary {
+    pub rel_path: str
+    pub format: str
+    pub size: u64
+}
+
+@derive(Eq, Show)
+pub struct InspectReport {
+    pub total_files: u64
+    pub total_bytes: u64
+    pub total_chunks: u64
+    pub binaries: Vec<BinarySummary>
+}
+
+/// Inspect raw file bytes with Blood's pure `pkg/binfmt` parser to detect
+/// Windows PE, Linux ELF64, and macOS Mach-O 64 (including code signatures).
+pub fn detect_binary_format(bytes: [u8]) -> str {
+    if binfmt.parse_macho64(bytes) is .Some(_) {
+        if binfmt.is_signed(bytes) {
+            return "macho64-signed"
+        }
+        return "macho64"
+    }
+    if binfmt.parse_elf64(bytes) is .Some(_) {
+        return "elf64"
+    }
+    if binfmt.parse_pe(bytes) is .Some(_) {
+        return "pe"
+    }
+    "data"
+}
+
+fn is_binary_format(fmt: str) -> bool {
+    fmt != "data"
+}
+
+fn collect_files_rec(base_dir: str, rel_prefix: str, mut out: Vec<str>) needs { std.sys.Fs } fails { DepotError } {
+    let dir_path = if rel_prefix.is_empty() {
+        base_dir.clone()
+    } else {
+        std.path.join(base_dir, rel_prefix)
+    }
+    let entries = try {
+        std.sys.Fs.list(dir_path)?
+    } catch {
+        _ => fail DepotError { msg: "failed to list directory: ${dir_path}" }
+    }
+
+    // Sort directory entries deterministically so manifests are reproducible.
+    entries.sort_by({ a, b =>
+        if a.name < b.name {
+            std.Ordering.Less
+        } else if a.name > b.name {
+            std.Ordering.Greater
+        } else {
+            std.Ordering.Equal
+        }
+    })
+
+    for entry in entries {
+        if entry.name == ".DS_Store" || entry.name == ".og-install-state.json" {
+            continue
+        }
+        let next_rel = if rel_prefix.is_empty() {
+            entry.name.clone()
+        } else {
+            "${rel_prefix}/${entry.name}"
+        }
+        match entry.kind {
+            std.sys.FileKind.Dir => {
+                collect_files_rec(base_dir, next_rel, mut out)?
+            }
+            std.sys.FileKind.File => {
+                out.push(move next_rel)
+            }
+            _ => {}
+        }
+    }
+}
+
+fn derive_chunk_nonce(salt: [u8], plain_hash: str) -> Vec<u8> needs { pqcrypto.Crypto } fails { DepotError } {
+    let buf = std.bytes.Bytes.with_capacity(salt.len() + plain_hash.len() + 16u64)
+    buf.push_str("og-nonce-v1:")
+    buf.push_bytes(salt)
+    buf.push_str(plain_hash)
+    let digest = try {
+        pqcrypto.Crypto.sha256(buf.view_of())?
+    } catch {
+        _ => fail DepotError { msg: "sha256 nonce derivation failed" }
+    }
+    let nonce = Vec.with_capacity<u8>(12u64)
+    let i: u64 = 0
+    while i < 12u64 {
+        nonce.push(digest[i])
+        i = i + 1u64
+    }
+    nonce
+}
+
+fn chunk_aad(plain_hash: str) -> Vec<u8> {
+    std.bytes.of_str("og-depot-v1:${plain_hash}")
+}
+
+fn encode_chunk_payload(
+    raw: [u8],
+    plain_hash: str,
+    drm_key: Option<view Vec<u8>>,
+    drm_salt: Option<view Vec<u8>>
+) -> (Vec<u8>, bool) needs { pqcrypto.Crypto } fails { DepotError } {
+    let z = std.compress.zstd.compress(raw)
+    let use_zstd = z.len() < raw.len()
+    let body = if use_zstd {
+        move z
+    } else {
+        let copy = Vec.with_capacity<u8>(raw.len())
+        let i: u64 = 0
+        while i < raw.len() {
+            copy.push(raw[i])
+            i = i + 1u64
+        }
+        copy
+    }
+
+    match drm_key {
+        .Some(k) => {
+            let salt = match drm_salt {
+                .Some(s) => s,
+                .None => fail DepotError { msg: "missing DRM salt" },
+            }
+            let nonce = derive_chunk_nonce(salt.view_of(), plain_hash)?
+            let aad = chunk_aad(plain_hash)
+            let ct = try {
+                pqcrypto.Crypto.aes256gcm_encrypt(k.view_of(), nonce.view_of(), aad.view_of(), body.view_of())?
+            } catch {
+                _ => fail DepotError { msg: "AES-256-GCM chunk encrypt failed" }
+            }
+            (move ct, use_zstd)
+        }
+        .None => (move body, use_zstd),
+    }
+}
+
+fn decode_chunk_payload(
+    stored: [u8],
+    plain_hash: str,
+    raw_len: u64,
+    compressed: bool,
+    drm_key: Option<view Vec<u8>>,
+    drm_salt: Option<view Vec<u8>>
+) -> Vec<u8> needs { pqcrypto.Crypto } fails { DepotError } {
+    let decrypted = match drm_key {
+        .Some(k) => {
+            let salt = match drm_salt {
+                .Some(s) => s,
+                .None => fail DepotError { msg: "missing DRM salt for decryption" },
+            }
+            let nonce = derive_chunk_nonce(salt.view_of(), plain_hash)?
+            let aad = chunk_aad(plain_hash)
+            try {
+                pqcrypto.Crypto.aes256gcm_decrypt(k.view_of(), nonce.view_of(), aad.view_of(), stored)?
+            } catch {
+                _ => fail DepotError { msg: "AES-256-GCM chunk decrypt failed (wrong key or tampered chunk)" }
+            }
+        }
+        .None => {
+            let copy = Vec.with_capacity<u8>(stored.len())
+            let i: u64 = 0
+            while i < stored.len() {
+                copy.push(stored[i])
+                i = i + 1u64
+            }
+            copy
+        }
+    }
+
+    let raw = if compressed {
+        let max_out = if raw_len == 0u64 { 1u64 } else { raw_len }
+        try {
+            std.compress.zstd.decompress(decrypted.view_of(), max_out)?
+        } catch {
+            _ => fail DepotError { msg: "zstd chunk decompression failed" }
+        }
+    } else {
+        move decrypted
+    }
+
+    let actual_hash = try {
+        pqcrypto.sha256_hex(raw.view_of())?
+    } catch {
+        _ => fail DepotError { msg: "sha256 verify failed" }
+    }
+    if actual_hash != plain_hash {
+        fail DepotError { msg: "chunk hash mismatch: expected ${plain_hash}, got ${actual_hash}" }
+    }
+    raw
+}
+
+/// Inspect a local game directory without pushing (shows size, chunk count, and detected executables).
+pub fn inspect_dir(source_dir: str, cfg: ChunkConfig) -> InspectReport needs { std.sys.Fs } fails { DepotError } {
+    let rels = Vec.new<str>()
+    collect_files_rec(source_dir, "", mut rels)?
+
+    let total_bytes: u64 = 0
+    let total_chunks: u64 = 0
+    let binaries = Vec.new<BinarySummary>()
+
+    for rel in rels {
+        let full = std.path.join(source_dir, rel)
+        let data = try {
+            std.sys.Fs.read(full)?
+        } catch {
+            _ => fail DepotError { msg: "failed to read ${full}" }
+        }
+        total_bytes = total_bytes + data.len()
+        let spans = chunk_bytes(data.view_of(), cfg)
+        total_chunks = total_chunks + spans.len()
+        let fmt = detect_binary_format(data.view_of())
+        if is_binary_format(fmt) {
+            binaries.push(BinarySummary {
+                rel_path: rel.clone()
+                format: move fmt
+                size: data.len()
+            })
+        }
+    }
+
+    InspectReport {
+        total_files: rels.len()
+        total_bytes: total_bytes
+        total_chunks: total_chunks
+        binaries: move binaries
+    }
+}
+
+/// Pack a game build directory into FastCDC Zstd chunks (AES-256-GCM encrypted + X25519MLKEM768
+/// key-wrapped if DRM), deduplicate against `ChunkStore`, sign the manifest with `ML-DSA-65`,
+/// and publish it to the store.
+pub fn pack_and_push(
+    source_dir: str,
+    spec: PushSpec,
+    publisher_sk: [u8],
+    recipient_kem_pk: Option<view Vec<u8>>
+) -> PushReport needs { std.sys.Fs, pqcrypto.Crypto, ChunkStore } fails { DepotError } {
+    let rels = Vec.new<str>()
+    collect_files_rec(source_dir, "", mut rels)?
+
+    // Prepare optional DRM key envelope via X25519MLKEM768 hybrid KEM.
+    let drm_key_opt: Option<Vec<u8>> = .None
+    let drm_salt_opt: Option<Vec<u8>> = .None
+    let drm_env_opt: Option<DrmEnvelope> = .None
+
+    match spec.drm {
+        core.DrmMode.PlatformLicense => {
+            let kem_pk = match recipient_kem_pk {
+                .Some(pk) => pk,
+                .None => fail DepotError { msg: "DRM build requires a recipient X25519MLKEM768 public key" },
+            }
+            let enc = try {
+                pqcrypto.Crypto.hybrid_kem_encap(kem_pk.view_of())?
+            } catch {
+                _ => fail DepotError { msg: "X25519MLKEM768 encapsulation failed" }
+            }
+            let depot_key = try {
+                pqcrypto.Crypto.sha256(enc.shared_secret.view_of())?
+            } catch {
+                _ => fail DepotError { msg: "depot key derivation failed" }
+            }
+            let salt = try {
+                pqcrypto.Crypto.random_bytes(16u64)?
+            } catch {
+                _ => fail DepotError { msg: "CSPRNG salt generation failed" }
+            }
+            drm_env_opt = .Some(DrmEnvelope {
+                kem_alg: "X25519MLKEM768"
+                kem_ciphertext_hex: pqcrypto.hex_encode(enc.ciphertext.view_of())
+                salt_hex: pqcrypto.hex_encode(salt.view_of())
+            })
+            drm_key_opt = .Some(move depot_key)
+            drm_salt_opt = .Some(move salt)
+        }
+        core.DrmMode.DrmFree => {}
+    }
+
+    let files = Vec.new<FileEntry>()
+    let total_chunks: u64 = 0
+    let uploaded_chunks: u64 = 0
+    let deduped_chunks: u64 = 0
+    let total_raw_bytes: u64 = 0
+    let total_stored_bytes: u64 = 0
+    let uploaded_stored_bytes: u64 = 0
+    let detected_binaries: u64 = 0
+
+    for rel in rels {
+        let full = std.path.join(source_dir, rel)
+        let data = try {
+            std.sys.Fs.read(full)?
+        } catch {
+            _ => fail DepotError { msg: "failed to read file: ${full}" }
+        }
+        let st = try {
+            std.sys.Fs.stat(full)?
+        } catch {
+            _ => fail DepotError { msg: "failed to stat file: ${full}" }
+        }
+        let file_hash = try {
+            pqcrypto.sha256_hex(data.view_of())?
+        } catch {
+            _ => fail DepotError { msg: "file sha256 failed" }
+        }
+        let fmt = detect_binary_format(data.view_of())
+        let is_bin = is_binary_format(fmt)
+        if is_bin {
+            detected_binaries = detected_binaries + 1u64
+        }
+        let is_exec = is_bin || ((st.mode & 0x49u16) != 0u16)
+
+        let spans = chunk_bytes(data.view_of(), spec.chunk_cfg)
+        let chunk_refs = Vec.with_capacity<ChunkRef>(spans.len())
+
+        for span in spans {
+            total_chunks = total_chunks + 1u64
+            let slice = data.view_of()[span.offset..(span.offset + span.len)]
+            let plain_hash = try {
+                pqcrypto.sha256_hex(slice)?
+            } catch {
+                _ => fail DepotError { msg: "chunk sha256 failed" }
+            }
+
+            let key_view: Option<view Vec<u8>> = match drm_key_opt {
+                .Some(ref_k) => .Some(ref_k),
+                .None => .None,
+            }
+            let salt_view: Option<view Vec<u8>> = match drm_salt_opt {
+                .Some(ref_s) => .Some(ref_s),
+                .None => .None,
+            }
+            let (payload, compressed) = encode_chunk_payload(slice, plain_hash, key_view, salt_view)?
+            let stored_id = try {
+                pqcrypto.sha256_hex(payload.view_of())?
+            } catch {
+                _ => fail DepotError { msg: "stored chunk sha256 failed" }
+            }
+            let stored_len = payload.len()
+            total_stored_bytes = total_stored_bytes + stored_len
+
+            let already = try {
+                ChunkStore.has_chunk(stored_id)?
+            } catch {
+                _ => fail DepotError { msg: "store has_chunk failed" }
+            }
+            if already {
+                deduped_chunks = deduped_chunks + 1u64
+            } else {
+                try {
+                    ChunkStore.put_chunk(stored_id, payload.view_of())?
+                } catch {
+                    _ => fail DepotError { msg: "store put_chunk failed" }
+                }
+                uploaded_chunks = uploaded_chunks + 1u64
+                uploaded_stored_bytes = uploaded_stored_bytes + stored_len
+            }
+
+            chunk_refs.push(ChunkRef {
+                plain_sha256: move plain_hash
+                stored_id: move stored_id
+                raw_len: span.len
+                stored_len: stored_len
+                compressed: compressed
+            })
+        }
+
+        total_raw_bytes = total_raw_bytes + data.len()
+        files.push(FileEntry {
+            rel_path: rel.clone()
+            size: data.len()
+            file_sha256: move file_hash
+            binary_format: move fmt
+            executable: is_exec
+            chunks: move chunk_refs
+        })
+    }
+
+    let manifest = DepotManifest {
+        schema_version: 1u64
+        game_slug: spec.game_slug.clone()
+        channel: spec.channel.clone()
+        version: spec.version.clone()
+        drm: spec.drm
+        total_raw_bytes: total_raw_bytes
+        total_stored_bytes: total_stored_bytes
+        drm_envelope: move drm_env_opt
+        files: move files
+    }
+
+    let manifest_json = std.json.encode(manifest)
+    let manifest_bytes = std.bytes.of_str(manifest_json)
+    let sig = try {
+        pqcrypto.Crypto.mldsa65_sign(publisher_sk, manifest_bytes.view_of())?
+    } catch {
+        _ => fail DepotError { msg: "ML-DSA-65 manifest signing failed" }
+    }
+
+    let signed = SignedManifest {
+        sig_alg: "ML-DSA-65"
+        manifest_json: move manifest_json
+        signature_hex: pqcrypto.hex_encode(sig.view_of())
+    }
+    let signed_json = std.json.encode(signed)
+    let signed_bytes = std.bytes.of_str(signed_json)
+
+    try {
+        ChunkStore.put_manifest(spec.game_slug, spec.channel, spec.version, signed_bytes.view_of())?
+    } catch {
+        _ => fail DepotError { msg: "failed to store signed manifest" }
+    }
+
+    PushReport {
+        files_packed: rels.len()
+        total_chunks: total_chunks
+        uploaded_chunks: uploaded_chunks
+        deduped_chunks: deduped_chunks
+        total_raw_bytes: total_raw_bytes
+        uploaded_stored_bytes: uploaded_stored_bytes
+        detected_binaries: detected_binaries
+    }
+}
+
+/// Fetch and verify a `SignedManifest` using the publisher's `ML-DSA-65` public key.
+/// Fails closed if the signature is missing, malformed, or tampered.
+pub fn fetch_verified_manifest(
+    game_slug: str,
+    channel: str,
+    version: str,
+    publisher_pk: [u8]
+) -> DepotManifest needs { pqcrypto.Crypto, ChunkStore } fails { DepotError } {
+    let raw = try {
+        ChunkStore.get_manifest(game_slug, channel, version)?
+    } catch {
+        _ => fail DepotError { msg: "manifest not found: ${game_slug}/${channel}/${version}" }
+    }
+    let raw_str = try {
+        std.text.from_utf8(raw)?
+    } catch {
+        _ => fail DepotError { msg: "manifest is not valid UTF-8" }
+    }
+    let signed = try {
+        std.json.decode<SignedManifest>(raw_str)?
+    } catch {
+        _ => fail DepotError { msg: "failed to decode signed manifest JSON" }
+    }
+    if signed.sig_alg != "ML-DSA-65" {
+        fail DepotError { msg: "unsupported signature algorithm: ${signed.sig_alg}" }
+    }
+    let sig_bytes = try {
+        pqcrypto.hex_decode(signed.signature_hex)?
+    } catch {
+        _ => fail DepotError { msg: "invalid hex signature in manifest" }
+    }
+    let msg_bytes = std.bytes.of_str(signed.manifest_json)
+    let ok = try {
+        pqcrypto.Crypto.mldsa65_verify(publisher_pk, msg_bytes.view_of(), sig_bytes.view_of())?
+    } catch {
+        _ => fail DepotError { msg: "ML-DSA-65 verification error" }
+    }
+    if !ok {
+        fail DepotError { msg: "INVALID ML-DSA-65 MANIFEST SIGNATURE (refusing untrusted build)" }
+    }
+
+    try {
+        std.json.decode<DepotManifest>(signed.manifest_json)?
+    } catch {
+        _ => fail DepotError { msg: "failed to decode inner DepotManifest" }
+    }
+}
+
+/// Install or delta-update a game build into `target_dir`.
+/// - Verifies ML-DSA-65 manifest signature first.
+/// - Unwraps X25519MLKEM768 depot key if DRM.
+/// - Skips files already on disk whose SHA-256 matches (zero downloads).
+/// - For modified files, reuses existing local chunks where possible (delta patch!).
+/// - Removes stale files left behind from previous versions.
+pub fn install_or_update(
+    target_dir: str,
+    game_slug: str,
+    channel: str,
+    version: str,
+    publisher_pk: [u8],
+    recipient_kem_sk: Option<view Vec<u8>>
+) -> InstallReport needs { std.sys.Fs, pqcrypto.Crypto, ChunkStore } fails { DepotError } {
+    let manifest = fetch_verified_manifest(game_slug, channel, version, publisher_pk)?
+
+    let drm_key_opt: Option<Vec<u8>> = .None
+    let drm_salt_opt: Option<Vec<u8>> = .None
+
+    match manifest.drm {
+        core.DrmMode.PlatformLicense => {
+            let env = match manifest.drm_envelope {
+                .Some(e) => e,
+                .None => fail DepotError { msg: "DRM manifest missing drm_envelope" },
+            }
+            let kem_sk = match recipient_kem_sk {
+                .Some(sk) => sk,
+                .None => fail DepotError { msg: "DRM build requires recipient X25519MLKEM768 private key" },
+            }
+            let ct = try {
+                pqcrypto.hex_decode(env.kem_ciphertext_hex)?
+            } catch {
+                _ => fail DepotError { msg: "invalid KEM ciphertext hex" }
+            }
+            let salt = try {
+                pqcrypto.hex_decode(env.salt_hex)?
+            } catch {
+                _ => fail DepotError { msg: "invalid DRM salt hex" }
+            }
+            let ss = try {
+                pqcrypto.Crypto.hybrid_kem_decap(kem_sk.view_of(), ct.view_of())?
+            } catch {
+                _ => fail DepotError { msg: "X25519MLKEM768 decapsulation failed (unauthorized key)" }
+            }
+            let key = try {
+                pqcrypto.Crypto.sha256(ss.view_of())?
+            } catch {
+                _ => fail DepotError { msg: "depot key derivation failed" }
+            }
+            drm_key_opt = .Some(move key)
+            drm_salt_opt = .Some(move salt)
+        }
+        core.DrmMode.DrmFree => {}
+    }
+
+    try {
+        std.sys.Fs.make_dir_all(target_dir)?
+    } catch {
+        _ => fail DepotError { msg: "failed to create target_dir: ${target_dir}" }
+    }
+
+    // Track expected files so stale files from previous versions can be pruned.
+    let expected = Set.new<str>()
+    for f in manifest.files {
+        expected.insert(f.rel_path.clone())
+    }
+
+    // Index existing local files before overwriting so we can reuse unchanged chunks
+    // during delta updates of modified files.
+    let existing_files = Vec.new<str>()
+    collect_files_rec(target_dir, "", mut existing_files)?
+
+    let files_written: u64 = 0
+    let files_unchanged: u64 = 0
+    let chunks_fetched: u64 = 0
+    let bytes_downloaded: u64 = 0
+    let bytes_reused: u64 = 0
+
+    for f in manifest.files {
+        let dest = std.path.join(target_dir, f.rel_path)
+        let exists = try {
+            std.sys.Fs.exists(dest)?
+        } catch {
+            _ => false
+        }
+
+        let local_chunks = Map.new<str, Vec<u8>>()
+        if exists {
+            let old_data = try {
+                std.sys.Fs.read(dest)?
+            } catch {
+                _ => Vec.new<u8>()
+            }
+            let old_hash = try {
+                pqcrypto.sha256_hex(old_data.view_of())?
+            } catch {
+                _ => ""
+            }
+            if old_hash == f.file_sha256 {
+                files_unchanged = files_unchanged + 1u64
+                bytes_reused = bytes_reused + f.size
+                continue
+            }
+            // File changed: index its existing FastCDC chunks for delta reuse!
+            let old_spans = chunk_bytes(old_data.view_of(), ChunkConfig {})
+            for sp in old_spans {
+                let sl = old_data.view_of()[sp.offset..(sp.offset + sp.len)]
+                let h = try {
+                    pqcrypto.sha256_hex(sl)?
+                } catch {
+                    _ => ""
+                }
+                if !h.is_empty() && !local_chunks.contains(h) {
+                    let c = Vec.with_capacity<u8>(sp.len)
+                    let j: u64 = 0
+                    while j < sp.len {
+                        c.push(sl[j])
+                        j = j + 1u64
+                    }
+                    local_chunks.insert(move h, move c)
+                }
+            }
+        }
+
+        let assembled = std.bytes.Bytes.with_capacity(f.size)
+        for ch in f.chunks {
+            match local_chunks.get_view(ch.plain_sha256) {
+                .Some(local_bytes) => {
+                    assembled.push_bytes(local_bytes.view_of())
+                    bytes_reused = bytes_reused + ch.raw_len
+                }
+                .None => {
+                    let stored = try {
+                        ChunkStore.get_chunk(ch.stored_id)?
+                    } catch {
+                        _ => fail DepotError { msg: "missing chunk ${ch.stored_id} for ${f.rel_path}" }
+                    }
+                    bytes_downloaded = bytes_downloaded + stored.len()
+                    chunks_fetched = chunks_fetched + 1u64
+
+                    let key_view: Option<view Vec<u8>> = match drm_key_opt {
+                        .Some(ref_k) => .Some(ref_k),
+                        .None => .None,
+                    }
+                    let salt_view: Option<view Vec<u8>> = match drm_salt_opt {
+                        .Some(ref_s) => .Some(ref_s),
+                        .None => .None,
+                    }
+                    let raw_chunk = decode_chunk_payload(
+                        stored.view_of(),
+                        ch.plain_sha256,
+                        ch.raw_len,
+                        ch.compressed,
+                        key_view,
+                        salt_view
+                    )?
+                    assembled.push_bytes(raw_chunk.view_of())
+                }
+            }
+        }
+
+        let final_hash = try {
+            pqcrypto.sha256_hex(assembled.view_of())?
+        } catch {
+            _ => fail DepotError { msg: "sha256 failed on assembled file" }
+        }
+        if final_hash != f.file_sha256 {
+            fail DepotError { msg: "assembled file hash mismatch for ${f.rel_path}" }
+        }
+
+        let parent = try {
+            std.path.parent(dest)?
+        } catch {
+            _ => target_dir.clone()
+        }
+        try {
+            std.sys.Fs.make_dir_all(parent)?
+            std.sys.Fs.write_atomic(dest, assembled.view_of())?
+        } catch {
+            _ => fail DepotError { msg: "failed to write installed file: ${dest}" }
+        }
+        files_written = files_written + 1u64
+    }
+
+    // Remove stale files that existed previously but are no longer in the manifest.
+    let files_removed: u64 = 0
+    for old_rel in existing_files {
+        if !expected.contains(old_rel) {
+            let stale_path = std.path.join(target_dir, old_rel)
+            try {
+                std.sys.Fs.remove(stale_path)?
+                files_removed = files_removed + 1u64
+            } catch {
+                _ => {}
+            }
+        }
+    }
+
+    InstallReport {
+        files_written: files_written
+        files_unchanged: files_unchanged
+        files_removed: files_removed
+        chunks_fetched: chunks_fetched
+        bytes_downloaded: bytes_downloaded
+        bytes_reused: bytes_reused
+    }
+}
+
+/// Verify an installed game directory against its ML-DSA-65 signed manifest.
+pub fn verify_install(
+    target_dir: str,
+    game_slug: str,
+    channel: str,
+    version: str,
+    publisher_pk: [u8]
+) -> VerifyReport needs { std.sys.Fs, pqcrypto.Crypto, ChunkStore } fails { DepotError } {
+    let manifest = fetch_verified_manifest(game_slug, channel, version, publisher_pk)?
+
+    let files_ok: u64 = 0
+    let files_corrupted: u64 = 0
+    let files_missing: u64 = 0
+
+    for f in manifest.files {
+        let p = std.path.join(target_dir, f.rel_path)
+        let exists = try {
+            std.sys.Fs.exists(p)?
+        } catch {
+            _ => false
+        }
+        if !exists {
+            files_missing = files_missing + 1u64
+            continue
+        }
+        let data = try {
+            std.sys.Fs.read(p)?
+        } catch {
+            _ => {
+                files_corrupted = files_corrupted + 1u64
+                continue
+            }
+        }
+        let actual = try {
+            pqcrypto.sha256_hex(data.view_of())?
+        } catch {
+            _ => ""
+        }
+        if actual == f.file_sha256 {
+            files_ok = files_ok + 1u64
+        } else {
+            files_corrupted = files_corrupted + 1u64
+        }
+    }
+
+    VerifyReport {
+        ok: files_corrupted == 0u64 && files_missing == 0u64
+        files_ok: files_ok
+        files_corrupted: files_corrupted
+        files_missing: files_missing
+    }
+}

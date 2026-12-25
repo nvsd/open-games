@@ -1,0 +1,254 @@
+namespace depot;
+
+@overflow(wrap)
+fn make_synthetic_asset(size: u64, seed: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(size)
+    let s: u64 = seed
+    let i: u64 = 0
+    while i < size {
+        s = s * 6364136223846793005u64 + 1442695040888963407u64
+        out.push(((s >> 33u64) & 255u64).to_u8())
+        i = i + 1u64
+    }
+    out
+}
+
+test "fastcdc preserves majority of chunks across mid-file insertion" {
+    provide { pqcrypto.Native, pqcrypto.OpenSsl } {
+        let cfg = ChunkConfig { min_size: 4096u64, avg_size: 16384u64, max_size: 65536u64 }
+        let original = make_synthetic_asset(200000u64, 42u64)
+        let spans_a = chunk_bytes(original.view_of(), cfg)
+        assert spans_a.len() >= 4u64
+
+        let hashes_a = Set.new<str>()
+        for sp in spans_a {
+            let h = pqcrypto.sha256_hex(original.view_of()[sp.offset..(sp.offset + sp.len)])?
+            hashes_a.insert(move h)
+        }
+
+        // Insert 137 bytes near the start — naive fixed-size chunking would invalidate 100% of chunks.
+        let edited = Vec.with_capacity<u8>(original.len() + 137u64)
+        let i: u64 = 0
+        while i < 1000u64 {
+            edited.push(original[i])
+            i = i + 1u64
+        }
+        let k: u64 = 0
+        while k < 137u64 {
+            edited.push((k & 255u64).to_u8())
+            k = k + 1u64
+        }
+        while i < original.len() {
+            edited.push(original[i])
+            i = i + 1u64
+        }
+
+        let spans_b = chunk_bytes(edited.view_of(), cfg)
+        let shared: u64 = 0
+        for sp in spans_b {
+            let h = pqcrypto.sha256_hex(edited.view_of()[sp.offset..(sp.offset + sp.len)])?
+            if hashes_a.contains(h) {
+                shared = shared + 1u64
+            }
+        }
+        // FastCDC must resynchronize and reuse > 60% of chunks even after an unaligned insertion!
+        assert shared * 10u64 >= spans_b.len() * 6u64
+    }
+}
+
+test "drm-free push, install, delta-update, and corruption verification" {
+    provide { std.sys.Host, pqcrypto.Native, pqcrypto.OpenSsl, MemStore } {
+        let tmp = std.r#test.TempDir.with_prefix("og-depot-free-")?
+        defer tmp.close_quiet()
+
+        let src_v1 = std.path.join(tmp.path(), "src-v1")
+        let src_v2 = std.path.join(tmp.path(), "src-v2")
+        let install_dir = std.path.join(tmp.path(), "installed")
+
+        std.sys.Fs.make_dir_all(std.path.join(src_v1, "assets"))?
+        std.sys.Fs.make_dir_all(std.path.join(src_v2, "assets"))?
+
+        let big_pak = make_synthetic_asset(180000u64, 99u64)
+        std.sys.Fs.write(std.path.join(src_v1, "assets/world.pak"), big_pak.clone())?
+        std.sys.Fs.write(std.path.join(src_v1, "README.txt"), std.bytes.of_str("Starfall Zero v1.0"))?
+        std.sys.Fs.write(std.path.join(src_v1, "old_notes.txt"), std.bytes.of_str("to be removed in v2"))?
+
+        // v2 keeps world.pak identical, updates README.txt, removes old_notes.txt, adds dlc.txt
+        std.sys.Fs.write(std.path.join(src_v2, "assets/world.pak"), big_pak)?
+        std.sys.Fs.write(std.path.join(src_v2, "README.txt"), std.bytes.of_str("Starfall Zero v2.0 - patch notes!"))?
+        std.sys.Fs.write(std.path.join(src_v2, "dlc.txt"), std.bytes.of_str("bonus level"))?
+
+        let pub_kp = pqcrypto.Crypto.mldsa65_keygen()?
+
+        // Push v1
+        let p1 = pack_and_push(
+            src_v1,
+            PushSpec { game_slug: "starfall", channel: "main", version: "1.0.0", drm: core.DrmMode.DrmFree },
+            pub_kp.secret_key.view_of(),
+            .None
+        )?
+        assert p1.files_packed == 3u64
+        assert p1.uploaded_chunks == p1.total_chunks
+
+        // Push v2 — world.pak chunks must be deduplicated!
+        let p2 = pack_and_push(
+            src_v2,
+            PushSpec { game_slug: "starfall", channel: "main", version: "2.0.0", drm: core.DrmMode.DrmFree },
+            pub_kp.secret_key.view_of(),
+            .None
+        )?
+        assert p2.files_packed == 3u64
+        assert p2.deduped_chunks > 0u64
+        assert p2.uploaded_chunks == 2u64
+
+        // Install v1
+        let i1 = install_or_update(install_dir, "starfall", "main", "1.0.0", pub_kp.public_key.view_of(), .None)?
+        assert i1.files_written == 3u64
+        assert i1.files_unchanged == 0u64
+
+        // Verify v1 is intact
+        let v1 = verify_install(install_dir, "starfall", "main", "1.0.0", pub_kp.public_key.view_of())?
+        assert v1.ok
+        assert v1.files_ok == 3u64
+
+        // Delta-update to v2: world.pak unchanged, old_notes.txt removed, only 2 small files fetched!
+        let i2 = install_or_update(install_dir, "starfall", "main", "2.0.0", pub_kp.public_key.view_of(), .None)?
+        assert i2.files_unchanged == 1u64
+        assert i2.files_written == 2u64
+        assert i2.files_removed == 1u64
+        assert i2.bytes_reused == 180000u64
+        assert !std.sys.Fs.exists(std.path.join(install_dir, "old_notes.txt"))?
+
+        // Corrupt a file on disk and confirm verify catches it
+        std.sys.Fs.write(std.path.join(install_dir, "README.txt"), std.bytes.of_str("CORRUPTED"))?
+        let v2_bad = verify_install(install_dir, "starfall", "main", "2.0.0", pub_kp.public_key.view_of())?
+        assert !v2_bad.ok
+        assert v2_bad.files_corrupted == 1u64
+        assert v2_bad.files_ok == 2u64
+    }
+}
+
+test "drm build uses x25519-mlkem768 + aes256gcm and rejects unauthorized keys" {
+    provide { std.sys.Host, pqcrypto.Native, pqcrypto.OpenSsl, MemStore } {
+        let tmp = std.r#test.TempDir.with_prefix("og-depot-drm-")?
+        defer tmp.close_quiet()
+
+        let src = std.path.join(tmp.path(), "src")
+        let dest_ok = std.path.join(tmp.path(), "dest-ok")
+        let dest_bad = std.path.join(tmp.path(), "dest-bad")
+        std.sys.Fs.make_dir_all(src)?
+        std.sys.Fs.write(std.path.join(src, "secret.bin"), std.bytes.of_str("TOP-SECRET-DRM-GAME-ASSET-1234567890"))?
+
+        let pub_kp = pqcrypto.Crypto.mldsa65_keygen()?
+        let recipient_kp = pqcrypto.Crypto.hybrid_kem_keygen()?
+        let attacker_kp = pqcrypto.Crypto.hybrid_kem_keygen()?
+
+        let push = pack_and_push(
+            src,
+            PushSpec { game_slug: "vault-game", channel: "main", version: "1.0.0", drm: core.DrmMode.PlatformLicense },
+            pub_kp.secret_key.view_of(),
+            .Some(recipient_kp.public_key)
+        )?
+        assert push.files_packed == 1u64
+        assert push.uploaded_chunks == 1u64
+
+        // Entitled recipient decrypts cleanly
+        let inst = install_or_update(
+            dest_ok,
+            "vault-game",
+            "main",
+            "1.0.0",
+            pub_kp.public_key.view_of(),
+            .Some(recipient_kp.secret_key)
+        )?
+        assert inst.files_written == 1u64
+        let recovered = std.sys.Fs.read_text(std.path.join(dest_ok, "secret.bin"))?
+        assert recovered == "TOP-SECRET-DRM-GAME-ASSET-1234567890"
+
+        // Wrong KEM private key MUST fail decryption!
+        let rejected = try {
+            let _ = install_or_update(
+                dest_bad,
+                "vault-game",
+                "main",
+                "1.0.0",
+                pub_kp.public_key.view_of(),
+                .Some(attacker_kp.secret_key)
+            )?
+            false
+        } catch {
+            DepotError { .. } => true
+        }
+        assert rejected
+
+        // Wrong ML-DSA-65 publisher public key MUST fail manifest signature verification!
+        let wrong_pub_kp = pqcrypto.Crypto.mldsa65_keygen()?
+        let bad_sig = try {
+            let _ = fetch_verified_manifest("vault-game", "main", "1.0.0", wrong_pub_kp.public_key.view_of())?
+            false
+        } catch {
+            DepotError { .. } => true
+        }
+        assert bad_sig
+    }
+}
+
+test "local fs store end-to-end + mid-file delta patching" {
+    provide { std.sys.Host, pqcrypto.Native, pqcrypto.OpenSsl } {
+        let tmp = std.r#test.TempDir.with_prefix("og-local-store-")?
+        defer tmp.close_quiet()
+
+        let store_dir = std.path.join(tmp.path(), "store")
+        let src_v1 = std.path.join(tmp.path(), "v1")
+        let src_v2 = std.path.join(tmp.path(), "v2")
+        let install_dir = std.path.join(tmp.path(), "game")
+        std.sys.Fs.make_dir_all(src_v1)?
+        std.sys.Fs.make_dir_all(src_v2)?
+
+        // Create a 300 KB asset and patch only the very end in v2
+        let asset_v1 = make_synthetic_asset(300000u64, 777u64)
+        let asset_v2 = asset_v1.clone()
+        asset_v2.push(0xdeu8)
+        asset_v2.push(0xadu8)
+        asset_v2.push(0xbeu8)
+        asset_v2.push(0xefu8)
+
+        std.sys.Fs.write(std.path.join(src_v1, "level.pak"), asset_v1)?
+        std.sys.Fs.write(std.path.join(src_v2, "level.pak"), asset_v2)?
+
+        let pub_kp = pqcrypto.Crypto.mldsa65_keygen()?
+
+        provide { LocalFsStore(store_dir) } {
+            let p1 = pack_and_push(
+                src_v1,
+                PushSpec { game_slug: "delta-test", channel: "main", version: "1.0.0", drm: core.DrmMode.DrmFree },
+                pub_kp.secret_key.view_of(),
+                .None
+            )?
+            assert p1.uploaded_chunks >= 3u64
+
+            let p2 = pack_and_push(
+                src_v2,
+                PushSpec { game_slug: "delta-test", channel: "main", version: "1.0.1", drm: core.DrmMode.DrmFree },
+                pub_kp.secret_key.view_of(),
+                .None
+            )?
+            // Only the final tail chunk changed — all earlier chunks deduped on push!
+            assert p2.deduped_chunks >= 2u64
+            assert p2.uploaded_chunks == 1u64
+
+            let i1 = install_or_update(install_dir, "delta-test", "main", "1.0.0", pub_kp.public_key.view_of(), .None)?
+            assert i1.files_written == 1u64
+
+            // Delta update to "latest" (1.0.1): must reuse unchanged local chunks and fetch ONLY 1 chunk!
+            let i2 = install_or_update(install_dir, "delta-test", "main", "latest", pub_kp.public_key.view_of(), .None)?
+            assert i2.files_written == 1u64
+            assert i2.chunks_fetched == 1u64
+            assert i2.bytes_reused > 100000u64
+
+            let ver = verify_install(install_dir, "delta-test", "main", "latest", pub_kp.public_key.view_of())?
+            assert ver.ok
+            assert ver.files_ok == 1u64
+        }
+    }
+}

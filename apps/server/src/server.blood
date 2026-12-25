@@ -1,0 +1,127 @@
+namespace server;
+
+@derive(std.Json, sql.Row, Eq, Show)
+pub struct GameRow {
+    pub id: i64
+    pub slug: str
+    pub title: str
+    pub developer: str
+    pub drm_free: bool
+}
+
+@derive(std.Json)
+pub struct NewGame {
+    pub slug: str
+    pub title: str
+    pub developer: str
+    pub drm_free: bool
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HealthStatus {
+    pub status: str
+    pub platform_cut_bps: u64
+    pub pq_sig_bytes: u64
+}
+
+pub struct ServerError {
+    pub msg: str
+}
+
+impl http.Status for ServerError {
+    fn status(e: ServerError) -> u16 { 500u16 }
+}
+
+@derive(http.Api)
+service CatalogApi {
+    @http.get(path: "/health")
+    fn health() -> HealthStatus fails { ServerError }
+
+    @http.post(path: "/api/games", status: 201)
+    @http.body(game)
+    fn create_game(game: NewGame) -> GameRow fails { ServerError }
+
+    @http.get(path: "/api/games/{slug}")
+    fn get_game(slug: str) -> GameRow fails { std.NotFound, ServerError }
+}
+
+fn init_schema() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script(
+        "CREATE TABLE IF NOT EXISTS games (id INTEGER PRIMARY KEY AUTOINCREMENT, slug TEXT UNIQUE NOT NULL, title TEXT NOT NULL, developer TEXT NOT NULL, drm_free INTEGER NOT NULL)"
+    )?
+}
+
+layer SqliteCatalog: CatalogApi needs { sql.Db, pqcrypto.Crypto } {
+    fn health() -> HealthStatus fails { ServerError } {
+        let sig_len = try {
+            let kp = pqcrypto.Crypto.mldsa65_keygen()?
+            let msg = std.bytes.of_str("open-games:health")
+            let sig = pqcrypto.Crypto.mldsa65_sign(kp.secret_key.view_of(), msg.view_of())?
+            let ok = pqcrypto.Crypto.mldsa65_verify(kp.public_key.view_of(), msg.view_of(), sig.view_of())?
+            if ok { sig.len() } else { 0u64 }
+        } catch {
+            pqcrypto.CryptoError { .. } => fail ServerError { msg: "pq crypto error" }
+        }
+        if sig_len == 0u64 { fail ServerError { msg: "pq verify failed" } }
+        HealthStatus {
+            status: "ok"
+            platform_cut_bps: 0u64
+            pq_sig_bytes: sig_len
+        }
+    }
+
+    fn create_game(game: NewGame) -> GameRow fails { ServerError } {
+        let slug = game.slug.clone()
+        let title = game.title.clone()
+        let developer = game.developer.clone()
+        let drm_free = game.drm_free
+        try {
+            sql"INSERT INTO games(slug, title, developer, drm_free) VALUES($slug, $title, $developer, $drm_free) RETURNING id, slug, title, developer, drm_free"
+                .returning_one<GameRow>()?
+        } catch {
+            _ => fail ServerError { msg: "insert failed" }
+        }
+    }
+
+    fn get_game(slug: str) -> GameRow fails { std.NotFound, ServerError } {
+        let found = try {
+            sql"SELECT id, slug, title, developer, drm_free FROM games WHERE slug = $slug"
+                .query_opt<GameRow>()?
+        } catch {
+            _ => fail ServerError { msg: "query failed" }
+        }
+        found ?? fail std.NotFound {}
+    }
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error } {
+    provide { std.sys.Host, pqcrypto.Native, pqcrypto.OpenSsl, sql.sqlite.Memory, SqliteCatalog, CatalogApi.App } {
+        init_schema()?
+        std.sys.Stdio.eprintln("Open Games server listening on http://127.0.0.1:8080")
+        http.serve(8080u16)?
+    }
+}
+
+test "http + sqlite + ml-dsa-65 loopback end-to-end" {
+    provide { std.sys.Clock.Live, pqcrypto.Native, pqcrypto.OpenSsl, sql.sqlite.Memory, SqliteCatalog, CatalogApi.App, http.Call.Loopback } {
+        init_schema()?
+        let client = CatalogApi.Client { base: "http://local" }
+
+        let h = client.health()?
+        assert h.status == "ok"
+        assert h.platform_cut_bps == 0u64
+        assert h.pq_sig_bytes > 2000u64
+
+        let created = client.create_game(NewGame {
+            slug: "starfall-zero"
+            title: "Starfall Zero"
+            developer: "Indie Studio"
+            drm_free: true
+        })?
+        assert created.slug == "starfall-zero"
+        assert created.drm_free
+
+        let fetched = client.get_game("starfall-zero")?
+        assert fetched == created
+    }
+}

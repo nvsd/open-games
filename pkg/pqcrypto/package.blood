@@ -1,0 +1,34 @@
+Package {
+    name: "pqcrypto"
+    caps: []
+    ffi: Ffi {
+        symbols: [
+            "og_pq_random_bytes"
+            "og_pq_sha256"
+            "og_pq_mldsa65_keygen"
+            "og_pq_mldsa65_sign"
+            "og_pq_mldsa65_verify"
+            "og_pq_kem_keygen"
+            "og_pq_kem_encap"
+            "og_pq_kem_decap"
+            "og_pq_aes256gcm_encrypt"
+            "og_pq_aes256gcm_decrypt"
+        ]
+        macos: Link {
+            c_sources: ["c/og_pqcrypto.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2", "-I/opt/homebrew/include", "-I/usr/local/include"]
+            libs: ["crypto"]
+            ld_flags: ["-L/opt/homebrew/lib", "-L/usr/local/lib", "-Wl,-rpath,/opt/homebrew/lib"]
+        }
+        linux: Link {
+            c_sources: ["c/og_pqcrypto.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2", "-I/usr/local/include"]
+            libs: ["crypto"]
+            ld_flags: ["-L/usr/local/lib"]
+        }
+        windows: Link {
+            c_sources: ["c/og_pqcrypto.c"]
+            libs: ["libcrypto"]
+        }
+    }
+}

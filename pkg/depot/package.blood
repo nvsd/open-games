@@ -1,0 +1,8 @@
+Package {
+    name: "depot"
+    deps: [
+        Dep { name: "core", allow_ffi: true }
+        Dep { name: "pqcrypto", allow_ffi: true }
+        Dep { name: "binfmt", source: .Blood }
+    ]
+}

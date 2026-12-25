@@ -1,0 +1,156 @@
+namespace depot;
+
+pub struct StoreError {
+    pub msg: str
+}
+
+/// Pure Blood capability interface for content-addressed chunk & manifest storage.
+/// Swap LocalFsStore <-> MemStore <-> R2/HTTP store via a single `provide`.
+pub service ChunkStore {
+    fn has_chunk(id: str) -> bool fails { StoreError }
+    fn put_chunk(id: str, data: [u8]) fails { StoreError }
+    fn get_chunk(id: str) -> Vec<u8> fails { StoreError }
+    fn put_manifest(game: str, channel: str, version: str, data: [u8]) fails { StoreError }
+    fn get_manifest(game: str, channel: str, version: str) -> Vec<u8> fails { StoreError }
+}
+
+fn manifest_key(game: str, channel: str, version: str) -> str {
+    "${game}/${channel}/${version}"
+}
+
+pub layer MemStore: ChunkStore {
+    let chunks: std.sync.Shared<std.sync.Mutex<Map<str, Vec<u8>>>> =
+        std.sync.Shared.new_mutex<Map<str, Vec<u8>>>(Map.new<str, Vec<u8>>())
+    let manifests: std.sync.Shared<std.sync.Mutex<Map<str, Vec<u8>>>> =
+        std.sync.Shared.new_mutex<Map<str, Vec<u8>>>(Map.new<str, Vec<u8>>())
+
+    fn has_chunk(id: str) -> bool fails { StoreError } {
+        std.sync.Shared.with_mutex(chunks, { m => m.contains(id) })
+    }
+
+    fn put_chunk(id: str, data: [u8]) fails { StoreError } {
+        let copy = Vec.with_capacity<u8>(data.len())
+        let i: u64 = 0
+        while i < data.len() {
+            copy.push(data[i])
+            i = i + 1u64
+        }
+        std.sync.Shared.with_mutex(chunks, { mut m =>
+            m.insert(id.clone(), move copy)
+        })
+    }
+
+    fn get_chunk(id: str) -> Vec<u8> fails { StoreError } {
+        let opt: Option<Vec<u8>> = std.sync.Shared.with_mutex(chunks, { m =>
+            match m.get_view(id) {
+                .Some(v) => Option<Vec<u8>>.Some(v.to_owned()),
+                .None => Option<Vec<u8>>.None,
+            }
+        })
+        match move opt {
+            .Some(v) => v,
+            .None => fail StoreError { msg: "chunk not found: ${id}" },
+        }
+    }
+
+    fn put_manifest(game: str, channel: str, version: str, data: [u8]) fails { StoreError } {
+        let k1 = manifest_key(game, channel, version)
+        let k2 = manifest_key(game, channel, "latest")
+        let copy1 = Vec.with_capacity<u8>(data.len())
+        let copy2 = Vec.with_capacity<u8>(data.len())
+        let i: u64 = 0
+        while i < data.len() {
+            copy1.push(data[i])
+            copy2.push(data[i])
+            i = i + 1u64
+        }
+        std.sync.Shared.with_mutex(manifests, { mut m =>
+            m.insert(move k1, move copy1)
+            m.insert(move k2, move copy2)
+        })
+    }
+
+    fn get_manifest(game: str, channel: str, version: str) -> Vec<u8> fails { StoreError } {
+        let k = manifest_key(game, channel, version)
+        let opt: Option<Vec<u8>> = std.sync.Shared.with_mutex(manifests, { m =>
+            match m.get_view(k) {
+                .Some(v) => Option<Vec<u8>>.Some(v.to_owned()),
+                .None => Option<Vec<u8>>.None,
+            }
+        })
+        match move opt {
+            .Some(v) => v,
+            .None => fail StoreError { msg: "manifest not found: ${k}" },
+        }
+    }
+}
+
+fn chunk_dir(root: str, id: str) -> str {
+    let prefix = if id.len() >= 2u64 { id[0u64..2u64].clone() } else { "00" }
+    std.path.join(std.path.join(root, "objects"), prefix)
+}
+
+fn chunk_path(root: str, id: str) -> str {
+    std.path.join(chunk_dir(root, id), id)
+}
+
+fn manifest_dir(root: str, game: str, channel: str) -> str {
+    std.path.join(std.path.join(std.path.join(root, "manifests"), game), channel)
+}
+
+fn manifest_path(root: str, game: str, channel: str, version: str) -> str {
+    std.path.join(manifest_dir(root, game, channel), "${version}.json")
+}
+
+pub layer LocalFsStore(root: str): ChunkStore needs { std.sys.Fs } {
+    fn has_chunk(id: str) -> bool fails { StoreError } {
+        let p = chunk_path(root, id)
+        try {
+            std.sys.Fs.exists(p)?
+        } catch {
+            _ => fail StoreError { msg: "fs exists failed for chunk ${id}" }
+        }
+    }
+
+    fn put_chunk(id: str, data: [u8]) fails { StoreError } {
+        let dir = chunk_dir(root, id)
+        let p = chunk_path(root, id)
+        try {
+            std.sys.Fs.make_dir_all(dir)?
+            std.sys.Fs.write_atomic(p, data)?
+        } catch {
+            _ => fail StoreError { msg: "fs write failed for chunk ${id}" }
+        }
+    }
+
+    fn get_chunk(id: str) -> Vec<u8> fails { StoreError } {
+        let p = chunk_path(root, id)
+        try {
+            std.sys.Fs.read(p)?
+        } catch {
+            _ => fail StoreError { msg: "chunk not found: ${id}" }
+        }
+    }
+
+    fn put_manifest(game: str, channel: str, version: str, data: [u8]) fails { StoreError } {
+        let dir = manifest_dir(root, game, channel)
+        let p = manifest_path(root, game, channel, version)
+        let latest = manifest_path(root, game, channel, "latest")
+        try {
+            std.sys.Fs.make_dir_all(dir)?
+            std.sys.Fs.write_atomic(p, data)?
+            std.sys.Fs.write_atomic(latest, data)?
+        } catch {
+            _ => fail StoreError { msg: "fs write failed for manifest ${game}/${channel}/${version}" }
+        }
+    }
+
+    fn get_manifest(game: str, channel: str, version: str) -> Vec<u8> fails { StoreError } {
+        let p = manifest_path(root, game, channel, version)
+        try {
+            std.sys.Fs.read(p)?
+        } catch {
+            _ => fail StoreError { msg: "manifest not found: ${game}/${channel}/${version}" }
+        }
+    }
+}

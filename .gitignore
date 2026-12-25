@@ -1,0 +1,10 @@
+.blood/
+target/
+*.o
+*.dylib
+*.so
+*.dll
+.DS_Store
+.env
+.env.local
+data/
