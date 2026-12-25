@@ -3,6 +3,8 @@
 #include <string.h>
 
 #include <openssl/evp.h>
+#include <openssl/hmac.h>
+#include <openssl/crypto.h>
 #include <openssl/x509.h>
 #include <openssl/rand.h>
 #include <openssl/core_names.h>
@@ -72,6 +74,47 @@ int32_t og_pq_sha256(
         return -2;
     }
     return 0;
+}
+
+int32_t og_pq_hmac_sha256(
+    const uint8_t *key, size_t key_len,
+    const uint8_t *data, size_t data_len,
+    uint8_t *out, size_t out_len
+) {
+    if (out_len < 32) return -1;
+    unsigned int md_len = 0;
+    const uint8_t empty = 0;
+    const uint8_t *k = key ? key : &empty;
+    const uint8_t *d = data ? data : &empty;
+    if (!HMAC(EVP_sha256(), k, (int)key_len, d, data_len, out, &md_len) || md_len != 32) {
+        return -2;
+    }
+    return 0;
+}
+
+int32_t og_pq_pbkdf2_sha256(
+    const uint8_t *pass, size_t pass_len,
+    const uint8_t *salt, size_t salt_len,
+    uint32_t iterations,
+    uint8_t *out, size_t out_len
+) {
+    if (out_len < 32 || iterations < 1000) return -1;
+    const uint8_t empty = 0;
+    const char *p = (const char *)(pass ? pass : &empty);
+    const uint8_t *s = salt ? salt : &empty;
+    if (PKCS5_PBKDF2_HMAC(p, (int)pass_len, s, (int)salt_len, (int)iterations, EVP_sha256(), 32, out) != 1) {
+        return -2;
+    }
+    return 0;
+}
+
+int32_t og_pq_ct_eq(
+    const uint8_t *a, size_t a_len,
+    const uint8_t *b, size_t b_len
+) {
+    if (a_len != b_len) return 0;
+    if (a_len == 0) return 1;
+    return CRYPTO_memcmp(a, b, a_len) == 0 ? 1 : 0;
 }
 
 int32_t og_pq_mldsa65_keygen(

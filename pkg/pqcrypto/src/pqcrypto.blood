@@ -17,6 +17,9 @@ pub struct Encapsulated {
 pub extern service Native {
     fn og_pq_random_bytes(mut out: [u8]) -> i32 = "og_pq_random_bytes";
     fn og_pq_sha256(data: [u8], mut out: [u8]) -> i32 = "og_pq_sha256";
+    fn og_pq_hmac_sha256(key: [u8], data: [u8], mut out: [u8]) -> i32 = "og_pq_hmac_sha256";
+    fn og_pq_pbkdf2_sha256(pass: [u8], salt: [u8], iterations: u32, mut out: [u8]) -> i32 = "og_pq_pbkdf2_sha256";
+    fn og_pq_ct_eq(a: [u8], b: [u8]) -> i32 = "og_pq_ct_eq";
     fn og_pq_mldsa65_keygen(
         mut pub_out: [u8], mut pub_len: u64,
         mut priv_out: [u8], mut priv_len: u64
@@ -56,6 +59,9 @@ pub extern service Native {
 pub service Crypto {
     fn random_bytes(len: u64) -> Vec<u8> fails { CryptoError }
     fn sha256(data: [u8]) -> Vec<u8> fails { CryptoError }
+    fn hmac_sha256(key: [u8], data: [u8]) -> Vec<u8> fails { CryptoError }
+    fn pbkdf2_sha256(pass: [u8], salt: [u8], iterations: u32) -> Vec<u8> fails { CryptoError }
+    fn ct_eq(a: [u8], b: [u8]) -> bool
     fn mldsa65_keygen() -> KeyPair fails { CryptoError }
     fn mldsa65_sign(secret_key: [u8], msg: [u8]) -> Vec<u8> fails { CryptoError }
     fn mldsa65_verify(public_key: [u8], msg: [u8], sig: [u8]) -> bool fails { CryptoError }
@@ -90,6 +96,24 @@ pub layer OpenSsl: Crypto needs { Native } {
         let rc = Native.og_pq_sha256(data, mut out.items.slice_mut(0u64, 32u64))
         if rc != 0i32 { fail CryptoError { code: rc } }
         out
+    }
+
+    fn hmac_sha256(key: [u8], data: [u8]) -> Vec<u8> fails { CryptoError } {
+        let out = zero_vec(32u64)
+        let rc = Native.og_pq_hmac_sha256(key, data, mut out.items.slice_mut(0u64, 32u64))
+        if rc != 0i32 { fail CryptoError { code: rc } }
+        out
+    }
+
+    fn pbkdf2_sha256(pass: [u8], salt: [u8], iterations: u32) -> Vec<u8> fails { CryptoError } {
+        let out = zero_vec(32u64)
+        let rc = Native.og_pq_pbkdf2_sha256(pass, salt, iterations, mut out.items.slice_mut(0u64, 32u64))
+        if rc != 0i32 { fail CryptoError { code: rc } }
+        out
+    }
+
+    fn ct_eq(a: [u8], b: [u8]) -> bool {
+        Native.og_pq_ct_eq(a, b) == 1i32
     }
 
     fn mldsa65_keygen() -> KeyPair fails { CryptoError } {

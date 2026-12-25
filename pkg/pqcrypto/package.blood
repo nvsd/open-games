@@ -5,6 +5,9 @@ Package {
         symbols: [
             "og_pq_random_bytes"
             "og_pq_sha256"
+            "og_pq_hmac_sha256"
+            "og_pq_pbkdf2_sha256"
+            "og_pq_ct_eq"
             "og_pq_mldsa65_keygen"
             "og_pq_mldsa65_sign"
             "og_pq_mldsa65_verify"

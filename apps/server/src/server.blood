@@ -1,127 +1,548 @@
 namespace server;
 
-@derive(std.Json, sql.Row, Eq, Show)
-pub struct GameRow {
-    pub id: i64
-    pub slug: str
-    pub title: str
-    pub developer: str
-    pub drm_free: bool
+fn err_resp(e: ApiErr) -> http.Response {
+    http.Response.error_json(e.status, e.code, e.msg)
 }
 
-@derive(std.Json)
-pub struct NewGame {
-    pub slug: str
-    pub title: str
-    pub developer: str
-    pub drm_free: bool
+fn with_cors(move r: http.Response) -> http.Response {
+    r.with_header("Access-Control-Allow-Origin", "*")
+        .with_header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-OG-Signature")
+        .with_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
 }
 
-@derive(std.Json, Eq, Show)
-pub struct HealthStatus {
-    pub status: str
-    pub platform_cut_bps: u64
-    pub pq_sig_bytes: u64
-}
-
-pub struct ServerError {
-    pub msg: str
-}
-
-impl http.Status for ServerError {
-    fn status(e: ServerError) -> u16 { 500u16 }
-}
-
-@derive(http.Api)
-service CatalogApi {
-    @http.get(path: "/health")
-    fn health() -> HealthStatus fails { ServerError }
-
-    @http.post(path: "/api/games", status: 201)
-    @http.body(game)
-    fn create_game(game: NewGame) -> GameRow fails { ServerError }
-
-    @http.get(path: "/api/games/{slug}")
-    fn get_game(slug: str) -> GameRow fails { std.NotFound, ServerError }
-}
-
-fn init_schema() needs { sql.Db } fails { sql.Error } {
-    sql.exec_script(
-        "CREATE TABLE IF NOT EXISTS games (id INTEGER PRIMARY KEY AUTOINCREMENT, slug TEXT UNIQUE NOT NULL, title TEXT NOT NULL, developer TEXT NOT NULL, drm_free INTEGER NOT NULL)"
-    )?
-}
-
-layer SqliteCatalog: CatalogApi needs { sql.Db, pqcrypto.Crypto } {
-    fn health() -> HealthStatus fails { ServerError } {
-        let sig_len = try {
-            let kp = pqcrypto.Crypto.mldsa65_keygen()?
-            let msg = std.bytes.of_str("open-games:health")
-            let sig = pqcrypto.Crypto.mldsa65_sign(kp.secret_key.view_of(), msg.view_of())?
-            let ok = pqcrypto.Crypto.mldsa65_verify(kp.public_key.view_of(), msg.view_of(), sig.view_of())?
-            if ok { sig.len() } else { 0u64 }
-        } catch {
-            pqcrypto.CryptoError { .. } => fail ServerError { msg: "pq crypto error" }
-        }
-        if sig_len == 0u64 { fail ServerError { msg: "pq verify failed" } }
-        HealthStatus {
-            status: "ok"
-            platform_cut_bps: 0u64
-            pq_sig_bytes: sig_len
-        }
+fn parse_json_body<T: std.Json>(req: http.Request) -> T fails { ApiErr } {
+    let raw = req.body_bytes()
+    let txt = try {
+        std.text.from_utf8_slice(raw)?
+    } catch {
+        _ => fail api_err(400u16, "invalid_utf8", "request body must be UTF-8 JSON")
     }
-
-    fn create_game(game: NewGame) -> GameRow fails { ServerError } {
-        let slug = game.slug.clone()
-        let title = game.title.clone()
-        let developer = game.developer.clone()
-        let drm_free = game.drm_free
-        try {
-            sql"INSERT INTO games(slug, title, developer, drm_free) VALUES($slug, $title, $developer, $drm_free) RETURNING id, slug, title, developer, drm_free"
-                .returning_one<GameRow>()?
-        } catch {
-            _ => fail ServerError { msg: "insert failed" }
-        }
-    }
-
-    fn get_game(slug: str) -> GameRow fails { std.NotFound, ServerError } {
-        let found = try {
-            sql"SELECT id, slug, title, developer, drm_free FROM games WHERE slug = $slug"
-                .query_opt<GameRow>()?
-        } catch {
-            _ => fail ServerError { msg: "query failed" }
-        }
-        found ?? fail std.NotFound {}
+    try {
+        std.json.decode<T>(txt)?
+    } catch {
+        _ => fail api_err(422u16, "invalid_json", "invalid JSON request body")
     }
 }
 
-pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error } {
-    provide { std.sys.Host, pqcrypto.Native, pqcrypto.OpenSsl, sql.sqlite.Memory, SqliteCatalog, CatalogApi.App } {
-        init_schema()?
-        std.sys.Stdio.eprintln("Open Games server listening on http://127.0.0.1:8080")
-        http.serve(8080u16)?
+fn query_param(req: http.Request, key: str) -> Option<str> {
+    let q_bytes = req.query()
+    if q_bytes.len() == 0u64 { return .None }
+    let q_str = try { std.text.from_utf8_slice(q_bytes)? } catch { _ => return .None }
+    let parts = q_str.split("&")
+    let prefix = "${key}="
+    for part in parts {
+        if part.starts_with(prefix) {
+            return .Some(part[prefix.len()..part.len()].clone())
+        }
+    }
+    .None
+}
+
+fn has_active_entitlement(user_id: i64, game_slug: str) -> bool needs { sql.Db } fails { ApiErr } {
+    let count = try {
+        sql"SELECT count(*) FROM entitlements WHERE game_slug = $game_slug AND user_id = $user_id AND active = 1"
+            .scalar<i64>()?
+    } catch {
+        _ => fail api_err(500u16, "db_error", "entitlement check failed")
+    }
+    count > 0i64
+}
+
+fn handle_health() -> http.Response needs { pqcrypto.Crypto, Authority } {
+    let sig_len = try {
+        let msg = std.bytes.of_str("open-games:health")
+        let sig = Authority.sign_bytes(msg.view_of())?
+        sig.len()
+    } catch {
+        _ => return err_resp(api_err(500u16, "crypto_error", "authority signing self-check failed"))
+    }
+    http.Response.json(200u16, HealthStatus {
+        status: "ok"
+        platform_cut_bps: 0u64
+        pq_sig_bytes: sig_len
+        authority_mldsa65_pub_hex: Authority.public_key_hex()
+    })
+}
+
+fn handle_list_games(req: http.Request) -> http.Response needs { sql.Db } {
+    let q_opt = query_param(req, "q")
+    let drm_free_opt = query_param(req, "drm_free")
+    let only_drm_free = match drm_free_opt {
+        .Some(v) => v == "true" || v == "1",
+        .None => false,
+    }
+    let rows = try {
+        sql"SELECT id, slug, title, developer, description, drm_free, price_cents, os_support, discord_invite, publisher_mldsa_pub_hex, owner_user_id FROM games ORDER BY id DESC"
+            .query_as<GameRow>()?
+    } catch {
+        _ => return err_resp(api_err(500u16, "db_error", "failed to list games"))
+    }
+
+    let filtered = Vec.new<GameRow>()
+    for g in move rows {
+        if only_drm_free && !g.drm_free { continue }
+        match q_opt {
+            .Some(q) => {
+                if !q.is_empty() && !g.title.contains(q) && !g.slug.contains(q) && !g.developer.contains(q) {
+                    continue
+                }
+            }
+            .None => {}
+        }
+        filtered.push(move g)
+    }
+    http.Response.json(200u16, filtered)
+}
+
+fn handle_create_game(req: http.Request) -> http.Response needs { sql.Db, pqcrypto.Crypto } {
+    let user = try { require_user(req.bearer())? } catch { e => return err_resp(e) }
+    let body = try { parse_json_body<CreateGameReq>(req)? } catch { e => return err_resp(e) }
+    if body.slug.is_empty() || body.title.is_empty() || body.developer.is_empty() {
+        return err_resp(api_err(400u16, "invalid_input", "slug, title, and developer are required"))
+    }
+    let slug = body.slug.clone()
+    let title = body.title.clone()
+    let dev = body.developer.clone()
+    let desc = body.description.clone()
+    let drm_free = body.drm_free
+    let price = body.price_cents
+    let os_sup = body.os_support.clone()
+    let disc = body.discord_invite.clone()
+    let pub_key = body.publisher_mldsa_pub_hex.clone()
+    let owner_id = user.id
+
+    let created = try {
+        sql"INSERT INTO games(slug, title, developer, description, drm_free, price_cents, os_support, discord_invite, publisher_mldsa_pub_hex, owner_user_id) VALUES($slug, $title, $dev, $desc, $drm_free, $price, $os_sup, $disc, $pub_key, $owner_id) RETURNING id, slug, title, developer, description, drm_free, price_cents, os_support, discord_invite, publisher_mldsa_pub_hex, owner_user_id"
+            .returning_one<GameRow>()?
+    } catch {
+        _ => return err_resp(api_err(409u16, "conflict", "game slug already exists"))
+    }
+    http.Response.json(201u16, created)
+}
+
+fn handle_get_game(req: http.Request) -> http.Response needs { sql.Db } {
+    let slug = req.param(0u64) ?? ""
+    let found = try {
+        sql"SELECT id, slug, title, developer, description, drm_free, price_cents, os_support, discord_invite, publisher_mldsa_pub_hex, owner_user_id FROM games WHERE slug = $slug"
+            .query_opt<GameRow>()?
+    } catch {
+        _ => return err_resp(api_err(500u16, "db_error", "game lookup failed"))
+    }
+    match move found {
+        .Some(g) => http.Response.json(200u16, g),
+        .None => err_resp(api_err(404u16, "not_found", "game not found")),
     }
 }
 
-test "http + sqlite + ml-dsa-65 loopback end-to-end" {
-    provide { std.sys.Clock.Live, pqcrypto.Native, pqcrypto.OpenSsl, sql.sqlite.Memory, SqliteCatalog, CatalogApi.App, http.Call.Loopback } {
-        init_schema()?
-        let client = CatalogApi.Client { base: "http://local" }
+fn handle_list_reviews(req: http.Request) -> http.Response needs { sql.Db } {
+    let slug = req.param(0u64) ?? ""
+    let rows = try {
+        sql"SELECT id, game_slug, user_id, username, recommended, body FROM reviews WHERE game_slug = $slug ORDER BY id DESC"
+            .query_as<ReviewRow>()?
+    } catch {
+        _ => return err_resp(api_err(500u16, "db_error", "reviews query failed"))
+    }
+    http.Response.json(200u16, rows)
+}
 
-        let h = client.health()?
-        assert h.status == "ok"
-        assert h.platform_cut_bps == 0u64
-        assert h.pq_sig_bytes > 2000u64
+fn handle_post_review(req: http.Request) -> http.Response needs { sql.Db, pqcrypto.Crypto } {
+    let user = try { require_user(req.bearer())? } catch { e => return err_resp(e) }
+    let slug = req.param(0u64) ?? ""
+    let entitled = try { has_active_entitlement(user.id, slug)? } catch { e => return err_resp(e) }
+    if !entitled {
+        return err_resp(api_err(403u16, "entitlement_required", "only verified owners can review this game"))
+    }
+    let body = try { parse_json_body<CreateReviewReq>(req)? } catch { e => return err_resp(e) }
+    let uid = user.id
+    let uname = user.username.clone()
+    let rec = body.recommended
+    let txt = body.body.clone()
+    let row = try {
+        sql"INSERT INTO reviews(game_slug, user_id, username, recommended, body) VALUES($slug, $uid, $uname, $rec, $txt) ON CONFLICT(game_slug, user_id) DO UPDATE SET recommended = excluded.recommended, body = excluded.body RETURNING id, game_slug, user_id, username, recommended, body"
+            .returning_one<ReviewRow>()?
+    } catch {
+        _ => return err_resp(api_err(500u16, "db_error", "failed to save review"))
+    }
+    http.Response.json(201u16, row)
+}
 
-        let created = client.create_game(NewGame {
-            slug: "starfall-zero"
-            title: "Starfall Zero"
-            developer: "Indie Studio"
-            drm_free: true
-        })?
-        assert created.slug == "starfall-zero"
-        assert created.drm_free
+fn handle_put_chunk(req: http.Request) -> http.Response needs { sql.Db, pqcrypto.Crypto, depot.ChunkStore } {
+    let _user = try { require_user(req.bearer())? } catch { e => return err_resp(e) }
+    let stored_id = req.param(0u64) ?? ""
+    let body = req.body_bytes()
+    let actual_id = try {
+        pqcrypto.sha256_hex(body)?
+    } catch {
+        _ => return err_resp(api_err(500u16, "crypto_error", "chunk hash failed"))
+    }
+    if actual_id != stored_id {
+        return err_resp(api_err(400u16, "hash_mismatch", "chunk SHA-256 does not match stored_id"))
+    }
+    try {
+        depot.ChunkStore.put_chunk(stored_id, body)?
+    } catch {
+        _ => return err_resp(api_err(500u16, "store_error", "failed to store chunk"))
+    }
+    http.Response.json(201u16, OkMessage { ok: true, message: "chunk stored" })
+}
 
-        let fetched = client.get_game("starfall-zero")?
-        assert fetched == created
+fn handle_get_chunk(req: http.Request) -> http.Response needs { depot.ChunkStore } {
+    let stored_id = req.param(0u64) ?? ""
+    let data = try {
+        depot.ChunkStore.get_chunk(stored_id)?
+    } catch {
+        _ => return err_resp(api_err(404u16, "not_found", "chunk not found"))
+    }
+    http.Response.bytes(200u16, move data).with_content_type("application/octet-stream")
+}
+
+fn handle_put_manifest(req: http.Request) -> http.Response needs { sql.Db, pqcrypto.Crypto, depot.ChunkStore } {
+    let user = try { require_user(req.bearer())? } catch { e => return err_resp(e) }
+    let slug = req.param(0u64) ?? ""
+    let channel = req.param(1u64) ?? "main"
+    let version = req.param(2u64) ?? ""
+
+    let game_opt = try {
+        sql"SELECT id, slug, title, developer, description, drm_free, price_cents, os_support, discord_invite, publisher_mldsa_pub_hex, owner_user_id FROM games WHERE slug = $slug"
+            .query_opt<GameRow>()?
+    } catch {
+        _ => return err_resp(api_err(500u16, "db_error", "game lookup failed"))
+    }
+    let game = match move game_opt {
+        .Some(g) => g,
+        .None => return err_resp(api_err(404u16, "not_found", "game not found")),
+    }
+    if game.owner_user_id != user.id {
+        return err_resp(api_err(403u16, "forbidden", "only game owner can publish manifests"))
+    }
+    if game.publisher_mldsa_pub_hex.is_empty() {
+        return err_resp(api_err(400u16, "no_publisher_key", "register publisher ML-DSA-65 public key before publishing"))
+    }
+
+    let raw = req.body_bytes()
+    let raw_str = try {
+        std.text.from_utf8_slice(raw)?
+    } catch {
+        _ => return err_resp(api_err(400u16, "invalid_utf8", "manifest must be UTF-8 JSON"))
+    }
+    let signed = try {
+        std.json.decode<depot.SignedManifest>(raw_str)?
+    } catch {
+        _ => return err_resp(api_err(422u16, "invalid_manifest", "invalid SignedManifest JSON"))
+    }
+    let pub_key = try {
+        pqcrypto.hex_decode(game.publisher_mldsa_pub_hex)?
+    } catch {
+        _ => return err_resp(api_err(500u16, "invalid_key", "corrupt publisher public key"))
+    }
+    let sig = try {
+        pqcrypto.hex_decode(signed.signature_hex)?
+    } catch {
+        _ => return err_resp(api_err(400u16, "invalid_sig", "malformed signature hex"))
+    }
+    let msg_bytes = std.bytes.of_str(signed.manifest_json)
+    let ok = try {
+        pqcrypto.Crypto.mldsa65_verify(pub_key.view_of(), msg_bytes.view_of(), sig.view_of())?
+    } catch {
+        _ => return err_resp(api_err(400u16, "sig_error", "ML-DSA-65 verification error"))
+    }
+    if !ok {
+        return err_resp(api_err(401u16, "invalid_signature", "manifest ML-DSA-65 signature invalid"))
+    }
+
+    try {
+        depot.ChunkStore.put_manifest(slug, channel, version, raw)?
+    } catch {
+        _ => return err_resp(api_err(500u16, "store_error", "failed to store manifest"))
+    }
+    http.Response.json(201u16, OkMessage { ok: true, message: "manifest published" })
+}
+
+fn handle_get_manifest(req: http.Request) -> http.Response needs { sql.Db, pqcrypto.Crypto, depot.ChunkStore } {
+    let slug = req.param(0u64) ?? ""
+    let channel = req.param(1u64) ?? "main"
+    let version = req.param(2u64) ?? "latest"
+
+    let game_opt = try {
+        sql"SELECT id, slug, title, developer, description, drm_free, price_cents, os_support, discord_invite, publisher_mldsa_pub_hex, owner_user_id FROM games WHERE slug = $slug"
+            .query_opt<GameRow>()?
+    } catch {
+        _ => return err_resp(api_err(500u16, "db_error", "game lookup failed"))
+    }
+    let game = match move game_opt {
+        .Some(g) => g,
+        .None => return err_resp(api_err(404u16, "not_found", "game not found")),
+    }
+
+    if !game.drm_free {
+        let user = try { require_user(req.bearer())? } catch { e => return err_resp(e) }
+        let entitled = try { has_active_entitlement(user.id, slug)? } catch { e => return err_resp(e) }
+        if !entitled && game.owner_user_id != user.id {
+            return err_resp(api_err(403u16, "entitlement_required", "active entitlement required for DRM build"))
+        }
+    }
+
+    let data = try {
+        depot.ChunkStore.get_manifest(slug, channel, version)?
+    } catch {
+        _ => return err_resp(api_err(404u16, "not_found", "manifest not found"))
+    }
+    http.Response.bytes(200u16, move data).with_content_type("application/json")
+}
+
+pub layer OpenGamesApp: http.App needs { sql.Db, pqcrypto.Crypto, Authority, depot.ChunkStore } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/health", 1u32)?
+        // Auth
+        b.add(.Post, "/api/auth/register", 10u32)?
+        b.add(.Post, "/api/auth/login", 11u32)?
+        b.add(.Post, "/api/auth/logout", 12u32)?
+        b.add(.Get, "/api/auth/me", 13u32)?
+        b.add(.Post, "/api/auth/device-key", 14u32)?
+        // Catalog & Reviews
+        b.add(.Get, "/api/games", 20u32)?
+        b.add(.Post, "/api/games", 21u32)?
+        b.add(.Get, "/api/games/{slug}", 22u32)?
+        b.add(.Get, "/api/games/{slug}/reviews", 23u32)?
+        b.add(.Post, "/api/games/{slug}/reviews", 24u32)?
+        // Entitlements & Model B Payments
+        b.add(.Get, "/api/me/entitlements", 30u32)?
+        b.add(.Post, "/api/entitlements/claim-free", 31u32)?
+        b.add(.Post, "/api/entitlements/redeem", 32u32)?
+        b.add(.Post, "/api/checkout/intent", 33u32)?
+        b.add(.Get, "/api/checkout/intent/{id}", 34u32)?
+        b.add(.Post, "/api/webhooks/payments/{slug}", 35u32)?
+        // Depot Broker
+        b.add(.Put, "/api/depot/chunks/{stored_id}", 40u32)?
+        b.add(.Get, "/api/depot/chunks/{stored_id}", 41u32)?
+        b.add(.Put, "/api/depot/{slug}/{channel}/{version}/manifest", 42u32)?
+        b.add(.Get, "/api/depot/{slug}/{channel}/{version}/manifest", 43u32)?
+        // Dev Portal & Discord
+        b.add(.Post, "/api/dev/games/{slug}/keys", 50u32)?
+        b.add(.Post, "/api/dev/games/{slug}/publisher-key", 51u32)?
+        b.add(.Post, "/api/dev/games/{slug}/webhooks", 52u32)?
+        b.add(.Post, "/api/dev/games/{slug}/discord", 53u32)?
+        b.add(.Post, "/api/discord/connect", 60u32)?
+        b.add(.Post, "/api/discord/sync-roles", 61u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.method() == http.Method.Options {
+            return with_cors(http.Response.no_content())
+        }
+        if http.unmatched_response(req) is .Some(answer) {
+            return with_cors(move answer)
+        }
+        let resp = match req.route_id() {
+            1u32 => handle_health(),
+            10u32 => {
+                let body = try { parse_json_body<RegisterReq>(req)? } catch { e => return with_cors(err_resp(e)) }
+                match try register_user(body) {
+                    .Ok(res) => http.Response.json(201u16, res),
+                    .Err(e) => err_resp(e),
+                }
+            }
+            11u32 => {
+                let body = try { parse_json_body<LoginReq>(req)? } catch { e => return with_cors(err_resp(e)) }
+                match try login_user(body) {
+                    .Ok(res) => http.Response.json(200u16, res),
+                    .Err(e) => err_resp(e),
+                }
+            }
+            12u32 => {
+                match try logout_session(req.bearer()) {
+                    .Ok(_) => http.Response.json(200u16, OkMessage { ok: true, message: "logged out" }),
+                    .Err(e) => err_resp(e),
+                }
+            }
+            13u32 => {
+                match try require_user(req.bearer()) {
+                    .Ok(u) => http.Response.json(200u16, u),
+                    .Err(e) => err_resp(e),
+                }
+            }
+            14u32 => {
+                let user = try { require_user(req.bearer())? } catch { e => return with_cors(err_resp(e)) }
+                let body = try { parse_json_body<DeviceKeyReq>(req)? } catch { e => return with_cors(err_resp(e)) }
+                let k = body.device_kem_pub_hex.clone()
+                let uid = user.id
+                let updated = try {
+                    sql"UPDATE users SET device_kem_pub_hex = $k WHERE id = $uid RETURNING id, username, email, discord_id, device_kem_pub_hex"
+                        .returning_one<UserRow>()?
+                } catch {
+                    _ => return with_cors(err_resp(api_err(500u16, "db_error", "failed to update device key")))
+                }
+                http.Response.json(200u16, updated)
+            }
+            20u32 => handle_list_games(req),
+            21u32 => handle_create_game(req),
+            22u32 => handle_get_game(req),
+            23u32 => handle_list_reviews(req),
+            24u32 => handle_post_review(req),
+            30u32 => {
+                let user = try { require_user(req.bearer())? } catch { e => return with_cors(err_resp(e)) }
+                let uid = user.id
+                let rows = try {
+                    sql"SELECT id, game_slug, user_id, rail, external_ref, active, issued_at, ticket_json, ticket_sig_hex FROM entitlements WHERE user_id = $uid ORDER BY id DESC"
+                        .query_as<EntitlementRow>()?
+                } catch {
+                    _ => return with_cors(err_resp(api_err(500u16, "db_error", "entitlements query failed")))
+                }
+                http.Response.json(200u16, rows)
+            }
+            31u32 => {
+                let user = try { require_user(req.bearer())? } catch { e => return with_cors(err_resp(e)) }
+                let body = try { parse_json_body<ClaimFreeReq>(req)? } catch { e => return with_cors(err_resp(e)) }
+                match try claim_free_game(user.id, body.game_slug) {
+                    .Ok(ent) => http.Response.json(201u16, ent),
+                    .Err(e) => err_resp(e),
+                }
+            }
+            32u32 => {
+                let user = try { require_user(req.bearer())? } catch { e => return with_cors(err_resp(e)) }
+                let body = try { parse_json_body<RedeemKeyReq>(req)? } catch { e => return with_cors(err_resp(e)) }
+                match try redeem_key(user.id, body.code) {
+                    .Ok(ent) => http.Response.json(201u16, ent),
+                    .Err(e) => err_resp(e),
+                }
+            }
+            33u32 => {
+                let user = try { require_user(req.bearer())? } catch { e => return with_cors(err_resp(e)) }
+                let body = try { parse_json_body<CreateCheckoutReq>(req)? } catch { e => return with_cors(err_resp(e)) }
+                match try create_checkout_intent(user.id, body.game_slug) {
+                    .Ok(intent) => http.Response.json(201u16, intent),
+                    .Err(e) => err_resp(e),
+                }
+            }
+            34u32 => {
+                let user = try { require_user(req.bearer())? } catch { e => return with_cors(err_resp(e)) }
+                let id = req.param(0u64) ?? ""
+                match try get_checkout_intent(user.id, id) {
+                    .Ok(intent) => http.Response.json(200u16, intent),
+                    .Err(e) => err_resp(e),
+                }
+            }
+            35u32 => {
+                let slug = req.param(0u64) ?? ""
+                let sig = req.header("X-OG-Signature")
+                match try process_payment_webhook(slug, sig, req.body_bytes()) {
+                    .Ok(res) => http.Response.json(200u16, res),
+                    .Err(e) => err_resp(e),
+                }
+            }
+            40u32 => handle_put_chunk(req),
+            41u32 => handle_get_chunk(req),
+            42u32 => handle_put_manifest(req),
+            43u32 => handle_get_manifest(req),
+            50u32 => {
+                let user = try { require_user(req.bearer())? } catch { e => return with_cors(err_resp(e)) }
+                let slug = req.param(0u64) ?? ""
+                let body = try { parse_json_body<GenerateKeysReq>(req)? } catch { e => return with_cors(err_resp(e)) }
+                match try generate_redeem_keys(user.id, slug, body.count) {
+                    .Ok(res) => http.Response.json(201u16, res),
+                    .Err(e) => err_resp(e),
+                }
+            }
+            51u32 => {
+                let user = try { require_user(req.bearer())? } catch { e => return with_cors(err_resp(e)) }
+                let slug = req.param(0u64) ?? ""
+                let body = try { parse_json_body<PublisherKeyReq>(req)? } catch { e => return with_cors(err_resp(e)) }
+                let pk = body.publisher_mldsa_pub_hex.clone()
+                let uid = user.id
+                let updated = try {
+                    sql"UPDATE games SET publisher_mldsa_pub_hex = $pk WHERE slug = $slug AND owner_user_id = $uid".exec()?
+                } catch {
+                    _ => return with_cors(err_resp(api_err(500u16, "db_error", "failed to update publisher key")))
+                }
+                if updated == 0i64 {
+                    err_resp(api_err(403u16, "forbidden", "game not found or not owner"))
+                } else {
+                    http.Response.json(200u16, OkMessage { ok: true, message: "publisher ML-DSA-65 public key updated" })
+                }
+            }
+            52u32 => {
+                let user = try { require_user(req.bearer())? } catch { e => return with_cors(err_resp(e)) }
+                let slug = req.param(0u64) ?? ""
+                let body = try { parse_json_body<ConfigureWebhookReq>(req)? } catch { e => return with_cors(err_resp(e)) }
+                match try configure_payment_adapter(user.id, slug, body) {
+                    .Ok(res) => http.Response.json(200u16, res),
+                    .Err(e) => err_resp(e),
+                }
+            }
+            53u32 => {
+                let user = try { require_user(req.bearer())? } catch { e => return with_cors(err_resp(e)) }
+                let slug = req.param(0u64) ?? ""
+                let body = try { parse_json_body<DiscordGameConfigReq>(req)? } catch { e => return with_cors(err_resp(e)) }
+                let gid = body.discord_guild_id.clone()
+                let rid = body.discord_owner_role_id.clone()
+                let wh = body.discord_release_webhook.clone()
+                let uid = user.id
+                let updated = try {
+                    sql"UPDATE games SET discord_guild_id = $gid, discord_owner_role_id = $rid, discord_release_webhook = $wh WHERE slug = $slug AND owner_user_id = $uid".exec()?
+                } catch {
+                    _ => return with_cors(err_resp(api_err(500u16, "db_error", "failed to update discord config")))
+                }
+                if updated == 0i64 {
+                    err_resp(api_err(403u16, "forbidden", "game not found or not owner"))
+                } else {
+                    http.Response.json(200u16, OkMessage { ok: true, message: "discord config saved" })
+                }
+            }
+            60u32 => {
+                let user = try { require_user(req.bearer())? } catch { e => return with_cors(err_resp(e)) }
+                let body = try { parse_json_body<DiscordConnectReq>(req)? } catch { e => return with_cors(err_resp(e)) }
+                let did = body.discord_id.clone()
+                let uid = user.id
+                let updated = try {
+                    sql"UPDATE users SET discord_id = $did WHERE id = $uid RETURNING id, username, email, discord_id, device_kem_pub_hex"
+                        .returning_one<UserRow>()?
+                } catch {
+                    _ => return with_cors(err_resp(api_err(500u16, "db_error", "failed to link discord")))
+                }
+                http.Response.json(200u16, updated)
+            }
+            61u32 => {
+                let user = try { require_user(req.bearer())? } catch { e => return with_cors(err_resp(e)) }
+                if user.discord_id.is_empty() {
+                    return with_cors(err_resp(api_err(400u16, "discord_not_linked", "link Discord account first")))
+                }
+                let uid = user.id
+                let grants = try {
+                    sql"SELECT e.game_slug AS game_slug, u.discord_id AS discord_id, g.discord_guild_id AS guild_id, g.discord_owner_role_id AS role_id FROM entitlements e JOIN users u ON u.id = e.user_id JOIN games g ON g.slug = e.game_slug WHERE e.user_id = $uid AND e.active = 1 AND g.discord_guild_id != '' AND g.discord_owner_role_id != ''"
+                        .query_as<DiscordRoleGrant>()?
+                } catch {
+                    _ => return with_cors(err_resp(api_err(500u16, "db_error", "role sync query failed")))
+                }
+                http.Response.json(200u16, grants)
+            }
+            _ => err_resp(api_err(404u16, "not_found", "route not found")),
+        }
+        with_cors(move resp)
+    }
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, pqcrypto.CryptoError } {
+    provide { std.sys.Host, pqcrypto.Native, pqcrypto.OpenSsl } {
+        let db_path = std.sys.Env.var("OG_DB_PATH") ?? "./data/open-games.db"
+        let store_dir = std.sys.Env.var("OG_STORE_DIR") ?? "./data/store"
+        let port_str = std.sys.Env.var("OG_PORT") ?? "8080"
+        let port = try { std.num.parse_u64(port_str)?.to_u16() } catch { _ => 8080u16 }
+
+        let parent = try { std.path.parent(db_path)? } catch { _ => "./data" }
+        std.sys.Fs.make_dir_all(parent)?
+        std.sys.Fs.make_dir_all(store_dir)?
+
+        let auth_kp = pqcrypto.Crypto.mldsa65_keygen()?
+
+        provide {
+            EphemeralAuthority(auth_kp.public_key, auth_kp.secret_key),
+            depot.LocalFsStore(store_dir),
+            sql.sqlite.Open(db_path, sql.sqlite.OpenOptions {}),
+            OpenGamesApp
+        } {
+            init_schema()?
+            std.sys.Stdio.eprintln("Open Games server listening on http://127.0.0.1:${port} (db=${db_path}, store=${store_dir})")
+            http.serve(port)?
+        }
     }
 }

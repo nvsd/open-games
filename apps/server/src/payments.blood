@@ -1,0 +1,273 @@
+namespace server;
+
+@derive(sql.Row)
+struct AdapterRow {
+    game_slug: str
+    provider: str
+    checkout_url_template: str
+    webhook_secret: str
+    active: bool
+}
+
+@derive(sql.Row)
+struct RedeemKeyLookup {
+    code_hash: str
+    game_slug: str
+    redeemed_by_user_id: i64
+    revoked: bool
+}
+
+pub fn claim_free_game(user_id: i64, game_slug: str) -> EntitlementRow needs { sql.Db, Authority } fails { ApiErr } {
+    let game_opt = try {
+        sql"SELECT id, slug, title, developer, description, drm_free, price_cents, os_support, discord_invite, publisher_mldsa_pub_hex, owner_user_id FROM games WHERE slug = $game_slug"
+            .query_opt<GameRow>()?
+    } catch {
+        _ => fail api_err(500u16, "db_error", "game lookup failed")
+    }
+    let game = match move game_opt {
+        .Some(g) => g,
+        .None => fail api_err(404u16, "not_found", "game not found"),
+    }
+    if game.price_cents > 0i64 {
+        fail api_err(402u16, "payment_required", "game is not free; use checkout intent or redeem key")
+    }
+    mint_signed_entitlement(game_slug, user_id, core.PaymentRail.FreeOrPwyw, "free", "")?
+}
+
+pub fn generate_redeem_keys(owner_id: i64, game_slug: str, count: u64) -> GeneratedKeysRes needs { sql.Db, pqcrypto.Crypto } fails { ApiErr } {
+    if count == 0u64 || count > 500u64 {
+        fail api_err(400u16, "invalid_count", "count must be between 1 and 500")
+    }
+    let game_opt = try {
+        sql"SELECT id, slug, title, developer, description, drm_free, price_cents, os_support, discord_invite, publisher_mldsa_pub_hex, owner_user_id FROM games WHERE slug = $game_slug"
+            .query_opt<GameRow>()?
+    } catch {
+        _ => fail api_err(500u16, "db_error", "game lookup failed")
+    }
+    let game = match move game_opt {
+        .Some(g) => g,
+        .None => fail api_err(404u16, "not_found", "game not found"),
+    }
+    if game.owner_user_id != owner_id {
+        fail api_err(403u16, "forbidden", "only the game owner can generate redeem keys")
+    }
+
+    let codes = Vec.with_capacity<str>(count)
+    let i: u64 = 0
+    while i < count {
+        let r = try {
+            pqcrypto.Crypto.random_bytes(8u64)?
+        } catch {
+            _ => fail api_err(500u16, "crypto_error", "CSPRNG failed")
+        }
+        let hex = pqcrypto.hex_encode(r.view_of())
+        let code = "OG-${hex[0u64..4u64]}-${hex[4u64..8u64]}-${hex[8u64..12u64]}-${hex[12u64..16u64]}"
+        let code_bytes = std.bytes.of_str(code)
+        let code_hash = try {
+            pqcrypto.sha256_hex(code_bytes.view_of())?
+        } catch {
+            _ => fail api_err(500u16, "crypto_error", "key hash failed")
+        }
+        try {
+            let _ = sql"INSERT INTO redeem_keys(code_hash, game_slug, created_by_user_id) VALUES($code_hash, $game_slug, $owner_id)".exec()?
+        } catch {
+            _ => fail api_err(500u16, "db_error", "failed to store redeem key")
+        }
+        codes.push(move code)
+        i = i + 1u64
+    }
+
+    GeneratedKeysRes { game_slug: game_slug.clone(), keys: move codes }
+}
+
+pub fn redeem_key(user_id: i64, code: str) -> EntitlementRow needs { sql.Db, pqcrypto.Crypto, Authority } fails { ApiErr } {
+    let trimmed = code.trim()
+    let code_bytes = std.bytes.of_str(trimmed)
+    let code_hash = try {
+        pqcrypto.sha256_hex(code_bytes.view_of())?
+    } catch {
+        _ => fail api_err(500u16, "crypto_error", "key hash failed")
+    }
+
+    let key_opt = try {
+        sql"SELECT code_hash, game_slug, redeemed_by_user_id, revoked FROM redeem_keys WHERE code_hash = $code_hash"
+            .query_opt<RedeemKeyLookup>()?
+    } catch {
+        _ => fail api_err(500u16, "db_error", "key lookup failed")
+    }
+    let key = match move key_opt {
+        .Some(k) => k,
+        .None => fail api_err(404u16, "invalid_key", "redeem key not found"),
+    }
+    if key.revoked || key.redeemed_by_user_id != 0i64 {
+        fail api_err(409u16, "key_used", "redeem key already used or revoked")
+    }
+
+    let updated = try {
+        sql"UPDATE redeem_keys SET redeemed_by_user_id = $user_id WHERE code_hash = $code_hash AND redeemed_by_user_id = 0 AND revoked = 0".exec()?
+    } catch {
+        _ => fail api_err(500u16, "db_error", "failed to mark key redeemed")
+    }
+    if updated == 0i64 {
+        fail api_err(409u16, "key_used", "redeem key already redeemed")
+    }
+
+    mint_signed_entitlement(key.game_slug, user_id, core.PaymentRail.RedeemKey, "redeem_key", code_hash)?
+}
+
+pub fn configure_payment_adapter(owner_id: i64, game_slug: str, req: ConfigureWebhookReq) -> OkMessage needs { sql.Db } fails { ApiErr } {
+    let game_opt = try {
+        sql"SELECT id, slug, title, developer, description, drm_free, price_cents, os_support, discord_invite, publisher_mldsa_pub_hex, owner_user_id FROM games WHERE slug = $game_slug"
+            .query_opt<GameRow>()?
+    } catch {
+        _ => fail api_err(500u16, "db_error", "game lookup failed")
+    }
+    let game = match move game_opt {
+        .Some(g) => g,
+        .None => fail api_err(404u16, "not_found", "game not found"),
+    }
+    if game.owner_user_id != owner_id {
+        fail api_err(403u16, "forbidden", "only game owner can configure payment adapter")
+    }
+    if req.provider.is_empty() || req.checkout_url_template.is_empty() || req.webhook_secret.len() < 8u64 {
+        fail api_err(400u16, "invalid_input", "provider, checkout_url_template, and webhook_secret (min 8 chars) required")
+    }
+    let provider = req.provider.clone()
+    let tmpl = req.checkout_url_template.clone()
+    let secret = req.webhook_secret.clone()
+    try {
+        let _ = sql"INSERT INTO payment_adapters(game_slug, provider, checkout_url_template, webhook_secret, active) VALUES($game_slug, $provider, $tmpl, $secret, 1) ON CONFLICT(game_slug) DO UPDATE SET provider = excluded.provider, checkout_url_template = excluded.checkout_url_template, webhook_secret = excluded.webhook_secret, active = 1".exec()?
+    } catch {
+        _ => fail api_err(500u16, "db_error", "failed to save payment adapter")
+    }
+    OkMessage { ok: true, message: "payment adapter configured" }
+}
+
+pub fn create_checkout_intent(user_id: i64, game_slug: str) -> CheckoutIntentRow needs { sql.Db, pqcrypto.Crypto } fails { ApiErr } {
+    let adapter_opt = try {
+        sql"SELECT game_slug, provider, checkout_url_template, webhook_secret, active FROM payment_adapters WHERE game_slug = $game_slug AND active = 1"
+            .query_opt<AdapterRow>()?
+    } catch {
+        _ => fail api_err(500u16, "db_error", "adapter lookup failed")
+    }
+    let adapter = match move adapter_opt {
+        .Some(a) => a,
+        .None => fail api_err(404u16, "no_payment_adapter", "developer has not configured a payment rail for this game"),
+    }
+
+    let r = try {
+        pqcrypto.Crypto.random_bytes(16u64)?
+    } catch {
+        _ => fail api_err(500u16, "crypto_error", "CSPRNG failed")
+    }
+    let intent_id = "chk_${pqcrypto.hex_encode(r.view_of())}"
+    let url1 = adapter.checkout_url_template.replace("{intent_id}", intent_id)
+    let checkout_url = url1.replace("{game_slug}", game_slug)
+    let provider = adapter.provider.clone()
+
+    try {
+        sql"INSERT INTO checkout_intents(id, game_slug, user_id, provider, checkout_url, status, external_ref) VALUES($intent_id, $game_slug, $user_id, $provider, $checkout_url, 'pending', '') RETURNING id, game_slug, user_id, provider, checkout_url, status, external_ref"
+            .returning_one<CheckoutIntentRow>()?
+    } catch {
+        _ => fail api_err(500u16, "db_error", "failed to create checkout intent")
+    }
+}
+
+pub fn get_checkout_intent(user_id: i64, intent_id: str) -> CheckoutIntentRow needs { sql.Db } fails { ApiErr } {
+    let found = try {
+        sql"SELECT id, game_slug, user_id, provider, checkout_url, status, external_ref FROM checkout_intents WHERE id = $intent_id AND user_id = $user_id"
+            .query_opt<CheckoutIntentRow>()?
+    } catch {
+        _ => fail api_err(500u16, "db_error", "intent lookup failed")
+    }
+    match move found {
+        .Some(i) => i,
+        .None => fail api_err(404u16, "not_found", "checkout intent not found"),
+    }
+}
+
+/// Process a Model B external payment webhook.
+/// Verifies HMAC-SHA256 (`X-OG-Signature: <hex>`) in constant time using the game's
+/// configured webhook secret before granting or revoking entitlements.
+pub fn process_payment_webhook(
+    game_slug: str,
+    sig_hex_opt: Option<str>,
+    raw_body: [u8]
+) -> OkMessage needs { sql.Db, pqcrypto.Crypto, Authority } fails { ApiErr } {
+    let sig_hex = match sig_hex_opt {
+        .Some(s) => s.clone(),
+        .None => fail api_err(401u16, "missing_signature", "missing X-OG-Signature header"),
+    }
+    let adapter_opt = try {
+        sql"SELECT game_slug, provider, checkout_url_template, webhook_secret, active FROM payment_adapters WHERE game_slug = $game_slug AND active = 1"
+            .query_opt<AdapterRow>()?
+    } catch {
+        _ => fail api_err(500u16, "db_error", "adapter lookup failed")
+    }
+    let adapter = match move adapter_opt {
+        .Some(a) => a,
+        .None => fail api_err(404u16, "no_payment_adapter", "no active payment adapter for game"),
+    }
+
+    let secret_bytes = std.bytes.of_str(adapter.webhook_secret)
+    let expected_mac = try {
+        pqcrypto.Crypto.hmac_sha256(secret_bytes.view_of(), raw_body)?
+    } catch {
+        _ => fail api_err(500u16, "crypto_error", "HMAC verification failed")
+    }
+    let provided_mac = try {
+        pqcrypto.hex_decode(sig_hex.trim())?
+    } catch {
+        _ => fail api_err(401u16, "invalid_signature", "malformed signature hex")
+    }
+    if !pqcrypto.Crypto.ct_eq(expected_mac.view_of(), provided_mac.view_of()) {
+        fail api_err(401u16, "invalid_signature", "HMAC-SHA256 webhook signature mismatch")
+    }
+
+    let body_str = try {
+        std.text.from_utf8_slice(raw_body)?
+    } catch {
+        _ => fail api_err(400u16, "invalid_utf8", "webhook body must be UTF-8 JSON")
+    }
+    let ev = try {
+        std.json.decode<PaymentWebhookEvent>(body_str)?
+    } catch {
+        _ => fail api_err(400u16, "invalid_json", "invalid webhook event JSON")
+    }
+
+    let intent_id = ev.intent_id.clone()
+    let intent_opt = try {
+        sql"SELECT id, game_slug, user_id, provider, checkout_url, status, external_ref FROM checkout_intents WHERE id = $intent_id AND game_slug = $game_slug"
+            .query_opt<CheckoutIntentRow>()?
+    } catch {
+        _ => fail api_err(500u16, "db_error", "intent lookup failed")
+    }
+    let intent = match move intent_opt {
+        .Some(i) => i,
+        .None => fail api_err(404u16, "not_found", "checkout intent not found for game"),
+    }
+
+    if ev.event_type == "payment.succeeded" {
+        let ext_ref = ev.external_ref.clone()
+        let _ = mint_signed_entitlement(game_slug, intent.user_id, core.PaymentRail.ExternalWebhook, adapter.provider, ext_ref.clone())?
+        try {
+            let _ = sql"UPDATE checkout_intents SET status = 'completed', external_ref = $ext_ref WHERE id = $intent_id".exec()?
+        } catch {
+            _ => fail api_err(500u16, "db_error", "failed to update intent")
+        }
+        return OkMessage { ok: true, message: "entitlement granted" }
+    }
+
+    if ev.event_type == "payment.refunded" || ev.event_type == "payment.chargeback" {
+        let uid = intent.user_id
+        try {
+            let _ = sql"UPDATE entitlements SET active = 0 WHERE game_slug = $game_slug AND user_id = $uid".exec()?
+            let _ = sql"UPDATE checkout_intents SET status = 'refunded' WHERE id = $intent_id".exec()?
+        } catch {
+            _ => fail api_err(500u16, "db_error", "failed to revoke entitlement")
+        }
+        return OkMessage { ok: true, message: "entitlement revoked" }
+    }
+
+    fail api_err(400u16, "unsupported_event", "unsupported event_type: ${ev.event_type}")
+}

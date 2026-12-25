@@ -1,0 +1,211 @@
+namespace server;
+
+/// Server-level ML-DSA-65 authority keypair used to sign issued EntitlementTickets.
+pub service Authority {
+    fn public_key_hex() -> str
+    fn sign_bytes(msg: [u8]) -> Vec<u8> fails { pqcrypto.CryptoError }
+}
+
+pub layer EphemeralAuthority(pub_key: Vec<u8>, sec_key: Vec<u8>): Authority needs { pqcrypto.Crypto } {
+    fn public_key_hex() -> str {
+        pqcrypto.hex_encode(pub_key.view_of())
+    }
+
+    fn sign_bytes(msg: [u8]) -> Vec<u8> fails { pqcrypto.CryptoError } {
+        pqcrypto.Crypto.mldsa65_sign(sec_key.view_of(), msg)?
+    }
+}
+
+@derive(sql.Row)
+struct PasswordCreds {
+    id: i64
+    username: str
+    email: str
+    password_hash: str
+    password_salt: str
+    discord_id: str
+    device_kem_pub_hex: str
+}
+
+const PBKDF2_ITERS: u32 = 100000u32;
+
+fn hash_password(password: str, salt: [u8]) -> str needs { pqcrypto.Crypto } fails { ApiErr } {
+    let pw_bytes = std.bytes.of_str(password)
+    let derived = try {
+        pqcrypto.Crypto.pbkdf2_sha256(pw_bytes.view_of(), salt, PBKDF2_ITERS)?
+    } catch {
+        _ => fail api_err(500u16, "crypto_error", "password hashing failed")
+    }
+    pqcrypto.hex_encode(derived.view_of())
+}
+
+fn create_session_token(user_id: i64) -> str needs { sql.Db, pqcrypto.Crypto } fails { ApiErr } {
+    let raw = try {
+        pqcrypto.Crypto.random_bytes(32u64)?
+    } catch {
+        _ => fail api_err(500u16, "crypto_error", "session token generation failed")
+    }
+    let token = "og_${pqcrypto.hex_encode(raw.view_of())}"
+    let token_bytes = std.bytes.of_str(token)
+    let token_hash = try {
+        pqcrypto.sha256_hex(token_bytes.view_of())?
+    } catch {
+        _ => fail api_err(500u16, "crypto_error", "session hash failed")
+    }
+    try {
+        let _ = sql"INSERT INTO sessions(token_hash, user_id, created_at) VALUES($token_hash, $user_id, 0)".exec()?
+    } catch {
+        _ => fail api_err(500u16, "db_error", "failed to persist session")
+    }
+    token
+}
+
+pub fn register_user(req: RegisterReq) -> AuthResponse needs { sql.Db, pqcrypto.Crypto } fails { ApiErr } {
+    if req.username.is_empty() || req.email.is_empty() || req.password.len() < 8u64 {
+        fail api_err(400u16, "invalid_input", "username, email, and password (min 8 chars) required")
+    }
+    let salt = try {
+        pqcrypto.Crypto.random_bytes(16u64)?
+    } catch {
+        _ => fail api_err(500u16, "crypto_error", "salt generation failed")
+    }
+    let salt_hex = pqcrypto.hex_encode(salt.view_of())
+    let pw_hash = hash_password(req.password, salt.view_of())?
+
+    let username = req.username.clone()
+    let email = req.email.clone()
+    let kem_pub = req.device_kem_pub_hex.clone()
+
+    let user = try {
+        sql"INSERT INTO users(username, email, password_hash, password_salt, device_kem_pub_hex) VALUES($username, $email, $pw_hash, $salt_hex, $kem_pub) RETURNING id, username, email, discord_id, device_kem_pub_hex"
+            .returning_one<UserRow>()?
+    } catch {
+        _ => fail api_err(409u16, "conflict", "username or email already exists")
+    }
+
+    let token = create_session_token(user.id)?
+    AuthResponse { token: move token, user: move user }
+}
+
+pub fn login_user(req: LoginReq) -> AuthResponse needs { sql.Db, pqcrypto.Crypto } fails { ApiErr } {
+    let email = req.email.clone()
+    let creds_opt = try {
+        sql"SELECT id, username, email, password_hash, password_salt, discord_id, device_kem_pub_hex FROM users WHERE email = $email"
+            .query_opt<PasswordCreds>()?
+    } catch {
+        _ => fail api_err(500u16, "db_error", "failed to query user")
+    }
+    let creds = match move creds_opt {
+        .Some(c) => c,
+        .None => fail api_err(401u16, "unauthorized", "invalid credentials"),
+    }
+    let salt = try {
+        pqcrypto.hex_decode(creds.password_salt)?
+    } catch {
+        _ => fail api_err(500u16, "crypto_error", "corrupt salt")
+    }
+    let actual_hash = hash_password(req.password, salt.view_of())?
+    let a = std.bytes.of_str(actual_hash)
+    let b = std.bytes.of_str(creds.password_hash)
+    if !pqcrypto.Crypto.ct_eq(a.view_of(), b.view_of()) {
+        fail api_err(401u16, "unauthorized", "invalid credentials")
+    }
+
+    let final_kem = if !req.device_kem_pub_hex.is_empty() {
+        let k = req.device_kem_pub_hex.clone()
+        let uid = creds.id
+        try {
+            let _ = sql"UPDATE users SET device_kem_pub_hex = $k WHERE id = $uid".exec()?
+        } catch {
+            _ => {}
+        }
+        req.device_kem_pub_hex.clone()
+    } else {
+        creds.device_kem_pub_hex.clone()
+    }
+
+    let token = create_session_token(creds.id)?
+    AuthResponse {
+        token: move token
+        user: UserRow {
+            id: creds.id
+            username: creds.username
+            email: creds.email
+            discord_id: creds.discord_id
+            device_kem_pub_hex: move final_kem
+        }
+    }
+}
+
+pub fn require_user(bearer: Option<str>) -> UserRow needs { sql.Db, pqcrypto.Crypto } fails { ApiErr } {
+    let tok = match bearer {
+        .Some(t) => t.clone(),
+        .None => fail api_err(401u16, "unauthorized", "missing Authorization: Bearer token"),
+    }
+    let tok_bytes = std.bytes.of_str(tok)
+    let tok_hash = try {
+        pqcrypto.sha256_hex(tok_bytes.view_of())?
+    } catch {
+        _ => fail api_err(500u16, "crypto_error", "token hash failed")
+    }
+    let found = try {
+        sql"SELECT u.id, u.username, u.email, u.discord_id, u.device_kem_pub_hex FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = $tok_hash"
+            .query_opt<UserRow>()?
+    } catch {
+        _ => fail api_err(500u16, "db_error", "session lookup failed")
+    }
+    match move found {
+        .Some(u) => u,
+        .None => fail api_err(401u16, "unauthorized", "invalid or expired session"),
+    }
+}
+
+pub fn logout_session(bearer: Option<str>) needs { sql.Db, pqcrypto.Crypto } fails { ApiErr } {
+    let tok = match bearer {
+        .Some(t) => t.clone(),
+        .None => return (),
+    }
+    let tok_bytes = std.bytes.of_str(tok)
+    let tok_hash = try {
+        pqcrypto.sha256_hex(tok_bytes.view_of())?
+    } catch {
+        _ => fail api_err(500u16, "crypto_error", "token hash failed")
+    }
+    try {
+        let _ = sql"DELETE FROM sessions WHERE token_hash = $tok_hash".exec()?
+    } catch {
+        _ => fail api_err(500u16, "db_error", "logout failed")
+    }
+}
+
+pub fn mint_signed_entitlement(
+    game_slug: str,
+    user_id: i64,
+    rail_enum: core.PaymentRail,
+    rail_name: str,
+    external_ref: str
+) -> EntitlementRow needs { sql.Db, Authority } fails { ApiErr } {
+    let ticket = core.EntitlementTicket {
+        game_slug: game_slug.clone()
+        user_id: "${user_id}"
+        rail: rail_enum
+        issued_at_unix: 1798156800u64
+        active: true
+    }
+    let ticket_json = std.json.encode(ticket)
+    let ticket_bytes = std.bytes.of_str(ticket_json)
+    let sig = try {
+        Authority.sign_bytes(ticket_bytes.view_of())?
+    } catch {
+        _ => fail api_err(500u16, "crypto_error", "ML-DSA-65 entitlement signing failed")
+    }
+    let sig_hex = pqcrypto.hex_encode(sig.view_of())
+    let issued_at: i64 = 1798156800i64
+
+    try {
+        sql"INSERT INTO entitlements(game_slug, user_id, rail, external_ref, active, issued_at, ticket_json, ticket_sig_hex) VALUES($game_slug, $user_id, $rail_name, $external_ref, 1, $issued_at, $ticket_json, $sig_hex) ON CONFLICT(game_slug, user_id) DO UPDATE SET rail = excluded.rail, external_ref = excluded.external_ref, active = 1, issued_at = excluded.issued_at, ticket_json = excluded.ticket_json, ticket_sig_hex = excluded.ticket_sig_hex RETURNING id, game_slug, user_id, rail, external_ref, active, issued_at, ticket_json, ticket_sig_hex"
+            .returning_one<EntitlementRow>()?
+    } catch {
+        _ => fail api_err(500u16, "db_error", "failed to store entitlement")
+    }
+}
