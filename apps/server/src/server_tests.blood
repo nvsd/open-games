@@ -31,7 +31,9 @@ test "persistent authority keypair survives restart" {
 }
 
 test "cloudflare r2 s3 sigv4 presigned url + local fallback" {
-    provide { pqcrypto.Native, pqcrypto.OpenSsl } {
+    provide { std.sys.Clock.Live, pqcrypto.Native, pqcrypto.OpenSsl } {
+        assert format_amz_utc(0i64) == "19700101T000000Z"
+        assert format_amz_utc(1798189200i64) == "20261225T090000Z"
         provide { StaticConfig(test_r2_cfg(), test_discord_cfg()) } {
             let res = presign_chunk("GET", "abcdef0123456789", 900u64)?
             assert res.backend == "r2"

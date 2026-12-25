@@ -17,7 +17,7 @@ struct RedeemKeyLookup {
     revoked: bool
 }
 
-pub fn claim_free_game(user_id: i64, game_slug: str) -> EntitlementRow needs { sql.Db, Authority } fails { ApiErr } {
+pub fn claim_free_game(user_id: i64, game_slug: str) -> EntitlementRow needs { sql.Db, std.sys.Clock, Authority } fails { ApiErr } {
     let game_opt = try {
         sql"SELECT id, slug, title, developer, description, drm_free, price_cents, os_support, discord_invite, publisher_mldsa_pub_hex, owner_user_id FROM games WHERE slug = $game_slug"
             .query_opt<GameRow>()?
@@ -80,7 +80,7 @@ pub fn generate_redeem_keys(owner_id: i64, game_slug: str, count: u64) -> Genera
     GeneratedKeysRes { game_slug: game_slug.clone(), keys: move codes }
 }
 
-pub fn redeem_key(user_id: i64, code: str) -> EntitlementRow needs { sql.Db, pqcrypto.Crypto, Authority } fails { ApiErr } {
+pub fn redeem_key(user_id: i64, code: str) -> EntitlementRow needs { sql.Db, std.sys.Clock, pqcrypto.Crypto, Authority } fails { ApiErr } {
     let trimmed = code.trim()
     let code_bytes = std.bytes.of_str(trimmed)
     let code_hash = try {
@@ -193,7 +193,7 @@ pub fn process_payment_webhook(
     game_slug: str,
     sig_hex_opt: Option<str>,
     raw_body: [u8]
-) -> OkMessage needs { sql.Db, pqcrypto.Crypto, Authority } fails { ApiErr } {
+) -> OkMessage needs { sql.Db, std.sys.Clock, pqcrypto.Crypto, Authority } fails { ApiErr } {
     let sig_hex = match sig_hex_opt {
         .Some(s) => s.clone(),
         .None => fail api_err(401u16, "missing_signature", "missing X-OG-Signature header"),

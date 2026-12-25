@@ -15,6 +15,7 @@ pub struct DiscordConfig {
 }
 
 pub struct ServerConfig {
+    pub host: str
     pub port: u16
     pub db_backend: str
     pub db_path: str
@@ -87,6 +88,16 @@ fn env_or_dotenv(name: str, dotenv: Map<str, str>, default_val: str) -> str need
     default_val.clone()
 }
 
+fn env_any(names: [str], dotenv: Map<str, str>, default_val: str) -> str needs { std.sys.Env } {
+    for name in names {
+        let v = env_or_dotenv(name, dotenv, "")
+        if !v.is_empty() && !v.starts_with("REPLACE_WITH_") {
+            return v
+        }
+    }
+    default_val.clone()
+}
+
 pub fn load_server_config() -> ServerConfig needs { std.sys.Env, std.sys.Fs } {
     let dotenv_txt = try {
         std.sys.Fs.read_text(".env")?
@@ -98,6 +109,7 @@ pub fn load_server_config() -> ServerConfig needs { std.sys.Env, std.sys.Fs } {
     let port = try { std.num.parse_u64(port_str)?.to_u16() } catch { _ => 8080u16 }
 
     ServerConfig {
+        host: env_or_dotenv("OG_HOST", dotenv, "127.0.0.1")
         port: port
         db_backend: env_or_dotenv("OG_DB_BACKEND", dotenv, "sqlite")
         db_path: env_or_dotenv("OG_DB_PATH", dotenv, "./data/open-games.db")
@@ -105,15 +117,15 @@ pub fn load_server_config() -> ServerConfig needs { std.sys.Env, std.sys.Fs } {
         store_dir: env_or_dotenv("OG_STORE_DIR", dotenv, "./data/store")
         keys_dir: env_or_dotenv("OG_KEYS_DIR", dotenv, "./data/keys")
         r2: R2Config {
-            account_id: env_or_dotenv("R2_ACCOUNT_ID", dotenv, "")
+            account_id: env_any(["R2_ACCOUNT_ID", "CLOUDFLARE_ACCOUNT_ID"], dotenv, "")
             bucket: env_or_dotenv("R2_BUCKET", dotenv, "open-games-depots")
-            access_key_id: env_or_dotenv("R2_ACCESS_KEY_ID", dotenv, "")
-            secret_access_key: env_or_dotenv("R2_SECRET_ACCESS_KEY", dotenv, "")
+            access_key_id: env_any(["R2_ACCESS_KEY_ID"], dotenv, "")
+            secret_access_key: env_any(["R2_SECRET_ACCESS_KEY"], dotenv, "")
         }
         discord: DiscordConfig {
-            client_id: env_or_dotenv("DISCORD_CLIENT_ID", dotenv, "")
-            client_secret: env_or_dotenv("DISCORD_CLIENT_SECRET", dotenv, "")
-            bot_token: env_or_dotenv("DISCORD_BOT_TOKEN", dotenv, "")
+            client_id: env_any(["DISCORD_CLIENT_ID", "AUTH_DISCORD_CLIENT_ID"], dotenv, "")
+            client_secret: env_any(["DISCORD_CLIENT_SECRET", "AUTH_DISCORD_CLIENT_SECRET"], dotenv, "")
+            bot_token: env_any(["DISCORD_BOT_TOKEN"], dotenv, "")
             redirect_uri: env_or_dotenv("DISCORD_REDIRECT_URI", dotenv, "http://127.0.0.1:8080/api/discord/callback")
         }
     }

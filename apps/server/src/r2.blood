@@ -89,16 +89,51 @@ pub fn presign_r2_url(
     "https://${host}${canonical_uri}?${canonical_qs}&X-Amz-Signature=${sig_hex}"
 }
 
+fn pad2(n: i64) -> str {
+    if n < 10i64 { "0${n}" } else { "${n}" }
+}
+
+fn pad4(n: i64) -> str {
+    if n < 10i64 { "000${n}" }
+    else if n < 100i64 { "00${n}" }
+    else if n < 1000i64 { "0${n}" }
+    else { "${n}" }
+}
+
+/// Convert Unix epoch seconds to AWS SigV4 UTC timestamp `YYYYMMDDTHHMMSSZ` (Howard Hinnant civil-from-days).
+pub fn format_amz_utc(unix_secs: i64) -> str {
+    let secs = if unix_secs < 0i64 { 0i64 } else { unix_secs }
+    let days = secs / 86400i64
+    let rem = secs % 86400i64
+    let hour = rem / 3600i64
+    let min = (rem % 3600i64) / 60i64
+    let sec = rem % 60i64
+
+    let z = days + 719468i64
+    let era = (if z >= 0i64 { z } else { z - 146096i64 }) / 146097i64
+    let doe = z - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y0 = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let day = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let month = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let year = if month <= 2i64 { y0 + 1i64 } else { y0 }
+
+    "${pad4(year)}${pad2(month)}${pad2(day)}T${pad2(hour)}${pad2(min)}${pad2(sec)}Z"
+}
+
 pub fn presign_chunk(
     method: str,
     stored_id: str,
     expires_secs: u64
-) -> PresignedUrlRes needs { AppConfig, pqcrypto.Crypto } fails { ApiErr } {
+) -> PresignedUrlRes needs { AppConfig, std.sys.Clock, pqcrypto.Crypto } fails { ApiErr } {
     let cfg = AppConfig.r2_config()
     if is_configured_secret(cfg.account_id) && is_configured_secret(cfg.access_key_id) && is_configured_secret(cfg.secret_access_key) {
         let prefix = if stored_id.len() >= 2u64 { stored_id[0u64..2u64].clone() } else { "00" }
         let obj_key = "objects/${prefix}/${stored_id}"
-        let url = presign_r2_url(cfg, method, obj_key, "20261225T090000Z", expires_secs)?
+        let amz_date = format_amz_utc(std.sys.Clock.wall().ns / 1000000000i64)
+        let url = presign_r2_url(cfg, method, obj_key, amz_date, expires_secs)?
         return PresignedUrlRes {
             url: move url
             method: method.clone()

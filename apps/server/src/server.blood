@@ -646,19 +646,28 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, pqcrypto.C
             TokenBucketRateLimit(move lim),
             depot.LocalFsStore(cfg.store_dir)
         } {
+            let bind_all = cfg.host == "0.0.0.0"
             if cfg.db_backend == "postgres" && !cfg.database_url.is_empty() {
                 let pool = sql.pg.Pool.open_url(cfg.database_url)?
                 defer pool.close()
                 provide { sql.pg.Pooled(pool), OpenGamesApp } {
                     init_schema_pg()?
-                    std.sys.Stdio.eprintln("Open Games server listening on http://127.0.0.1:${cfg.port} (db=postgres, store=${cfg.store_dir})")
-                    http.serve(cfg.port)?
+                    std.sys.Stdio.eprintln("Open Games server listening on http://${cfg.host}:${cfg.port} (db=postgres, store=${cfg.store_dir})")
+                    if bind_all {
+                        http.serve_with(cfg.port, http.ServeOptions { addr: http.ANY_ADDR }, { _ => .Continue })?
+                    } else {
+                        http.serve(cfg.port)?
+                    }
                 }
             } else {
                 provide { sql.sqlite.Open(cfg.db_path, sql.sqlite.OpenOptions {}), OpenGamesApp } {
                     init_schema()?
-                    std.sys.Stdio.eprintln("Open Games server listening on http://127.0.0.1:${cfg.port} (db=${cfg.db_path}, store=${cfg.store_dir})")
-                    http.serve(cfg.port)?
+                    std.sys.Stdio.eprintln("Open Games server listening on http://${cfg.host}:${cfg.port} (db=${cfg.db_path}, store=${cfg.store_dir})")
+                    if bind_all {
+                        http.serve_with(cfg.port, http.ServeOptions { addr: http.ANY_ADDR }, { _ => .Continue })?
+                    } else {
+                        http.serve(cfg.port)?
+                    }
                 }
             }
         }
