@@ -19,16 +19,16 @@ fn print_usage() needs { std.sys.Stdio } {
     out_line("  og inspect <dir>")
     out_line("      Inspect a game build directory (size, FastCDC chunks, PE/ELF/Mach-O binaries).")
     out_line("")
-    out_line("  og push <dir> --store <path> --game <slug> --version <ver> --key <priv.hex>")
-    out_line("          [--channel main] [--drm --kem-pub <pub.hex>]")
-    out_line("      Pack, deduplicate, PQ-sign, and publish a game build to a depot store.")
+    out_line("  og push <dir> (--store <path> | --remote <url> [--token <bearer>])")
+    out_line("          --game <slug> --version <ver> --key <priv.hex> [--channel main] [--drm --kem-pub <pub.hex>]")
+    out_line("      Pack, deduplicate, PQ-sign, and publish a game build to a local or remote depot.")
     out_line("")
-    out_line("  og install <target_dir> --store <path> --game <slug> --pub-key <pub.hex>")
-    out_line("             [--version latest] [--channel main] [--kem-key <priv.hex>]")
+    out_line("  og install <target_dir> (--store <path> | --remote <url> [--token <bearer>])")
+    out_line("             --game <slug> --pub-key <pub.hex> [--version latest] [--channel main] [--kem-key <priv.hex>]")
     out_line("      Verify ML-DSA-65 signature and install or delta-update a game build.")
     out_line("")
-    out_line("  og verify <target_dir> --store <path> --game <slug> --pub-key <pub.hex>")
-    out_line("            [--version latest] [--channel main]")
+    out_line("  og verify <target_dir> (--store <path> | --remote <url> [--token <bearer>])")
+    out_line("            --game <slug> --pub-key <pub.hex> [--version latest] [--channel main]")
     out_line("      Verify manifest ML-DSA-65 signature and SHA-256 integrity of all installed files.")
 }
 
@@ -131,15 +131,44 @@ fn cmd_inspect(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     0u8
 }
 
-fn cmd_push(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, pqcrypto.Crypto } {
+fn run_push_with_store(
+    src_dir: str,
+    spec: depot.PushSpec,
+    sk: [u8],
+    kem_pk_opt: Option<view Vec<u8>>,
+    is_drm: bool
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, pqcrypto.Crypto, depot.ChunkStore } {
+    let game = spec.game_slug.clone()
+    let version = spec.version.clone()
+    let channel = spec.channel.clone()
+    let rep = try {
+        depot.pack_and_push(src_dir, spec, sk, kem_pk_opt)?
+    } catch {
+        depot.DepotError { msg } => { err_line("error: ${msg}"); return 1u8 }
+    }
+    let mode_label = if is_drm { "PlatformLicense (X25519MLKEM768 + AES-256-GCM)" } else { "DRM-Free" }
+    out_line("Published ${game}@${version} [${channel}]")
+    out_line("  Mode:      ${mode_label}")
+    out_line("  Signed:    ML-DSA-65")
+    out_line("  Files:     ${rep.files_packed} (${rep.detected_binaries} native binaries detected)")
+    out_line("  Chunks:    ${rep.total_chunks} total (${rep.uploaded_chunks} uploaded, ${rep.deduped_chunks} deduped)")
+    out_line("  Raw size:  ${rep.total_raw_bytes} bytes")
+    out_line("  Uploaded:  ${rep.uploaded_stored_bytes} bytes")
+    0u8
+}
+
+fn cmd_push(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, pqcrypto.Crypto, http.Client } {
     if args.len() < 2u64 {
-        err_line("error: usage: og push <dir> --store <path> --game <slug> --version <ver> --key <priv.hex>")
+        err_line("error: usage: og push <dir> (--store <path> | --remote <url>) --game <slug> --version <ver> --key <priv.hex>")
         return 2u8
     }
     let src_dir = args[1u64].clone()
-    let store_dir = match find_flag(args, "--store") {
-        .Some(v) => v,
-        .None => { err_line("error: missing --store <path>"); return 2u8 }
+    let store_opt = find_flag(args, "--store")
+    let remote_opt = find_flag(args, "--remote")
+    let token = find_flag(args, "--token") ?? ""
+    if store_opt.is_none() && remote_opt.is_none() {
+        err_line("error: specify either --store <path> or --remote <url>")
+        return 2u8
     }
     let game = match find_flag(args, "--game") {
         .Some(v) => v,
@@ -185,38 +214,58 @@ fn cmd_push(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, pqcrypto.Crypt
         version: version.clone()
         drm: drm_mode
     }
+    let kem_view: Option<view Vec<u8>> = match kem_pk_opt {
+        .Some(ref_pk) => .Some(ref_pk),
+        .None => .None,
+    }
 
-    provide { depot.LocalFsStore(store_dir) } {
-        let kem_view: Option<view Vec<u8>> = match kem_pk_opt {
-            .Some(ref_pk) => .Some(ref_pk),
-            .None => .None,
+    match remote_opt {
+        .Some(remote_url) => {
+            provide { depot_http.HttpStore(remote_url, token) } {
+                run_push_with_store(src_dir, spec, sk.view_of(), kem_view, is_drm)
+            }
         }
-        let rep = try {
-            depot.pack_and_push(src_dir, spec, sk.view_of(), kem_view)?
-        } catch {
-            depot.DepotError { msg } => { err_line("error: ${msg}"); return 1u8 }
+        .None => {
+            let store_dir = store_opt ?? "."
+            provide { depot.LocalFsStore(store_dir) } {
+                run_push_with_store(src_dir, spec, sk.view_of(), kem_view, is_drm)
+            }
         }
-        let mode_label = if is_drm { "PlatformLicense (X25519MLKEM768 + AES-256-GCM)" } else { "DRM-Free" }
-        out_line("Published ${game}@${version} [${channel}]")
-        out_line("  Mode:      ${mode_label}")
-        out_line("  Signed:    ML-DSA-65")
-        out_line("  Files:     ${rep.files_packed} (${rep.detected_binaries} native binaries detected)")
-        out_line("  Chunks:    ${rep.total_chunks} total (${rep.uploaded_chunks} uploaded, ${rep.deduped_chunks} deduped)")
-        out_line("  Raw size:  ${rep.total_raw_bytes} bytes")
-        out_line("  Uploaded:  ${rep.uploaded_stored_bytes} bytes")
-        0u8
     }
 }
 
-fn cmd_install(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, pqcrypto.Crypto } {
+fn run_install_with_store(
+    target_dir: str,
+    game: str,
+    channel: str,
+    version: str,
+    pk: [u8],
+    kem_view: Option<view Vec<u8>>
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, pqcrypto.Crypto, depot.ChunkStore } {
+    let rep = try {
+        depot.install_or_update(target_dir, game, channel, version, pk, kem_view)?
+    } catch {
+        depot.DepotError { msg } => { err_line("error: ${msg}"); return 1u8 }
+    }
+    out_line("Installed ${game}@${version} [${channel}] -> ${target_dir}")
+    out_line("  Signature:  ML-DSA-65 verified")
+    out_line("  Files:      ${rep.files_written} written, ${rep.files_unchanged} unchanged, ${rep.files_removed} pruned")
+    out_line("  Transfer:   ${rep.chunks_fetched} chunks fetched (${rep.bytes_downloaded} bytes downloaded, ${rep.bytes_reused} bytes reused)")
+    0u8
+}
+
+fn cmd_install(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, pqcrypto.Crypto, http.Client } {
     if args.len() < 2u64 {
-        err_line("error: usage: og install <target_dir> --store <path> --game <slug> --pub-key <pub.hex>")
+        err_line("error: usage: og install <target_dir> (--store <path> | --remote <url>) --game <slug> --pub-key <pub.hex>")
         return 2u8
     }
     let target_dir = args[1u64].clone()
-    let store_dir = match find_flag(args, "--store") {
-        .Some(v) => v,
-        .None => { err_line("error: missing --store <path>"); return 2u8 }
+    let store_opt = find_flag(args, "--store")
+    let remote_opt = find_flag(args, "--remote")
+    let token = find_flag(args, "--token") ?? ""
+    if store_opt.is_none() && remote_opt.is_none() {
+        err_line("error: specify either --store <path> or --remote <url>")
+        return 2u8
     }
     let game = match find_flag(args, "--game") {
         .Some(v) => v,
@@ -247,34 +296,59 @@ fn cmd_install(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, pqcrypto.Cr
         }
         .None => .None,
     }
+    let kem_view: Option<view Vec<u8>> = match kem_sk_opt {
+        .Some(ref_sk) => .Some(ref_sk),
+        .None => .None,
+    }
 
-    provide { depot.LocalFsStore(store_dir) } {
-        let kem_view: Option<view Vec<u8>> = match kem_sk_opt {
-            .Some(ref_sk) => .Some(ref_sk),
-            .None => .None,
+    match remote_opt {
+        .Some(remote_url) => {
+            provide { depot_http.HttpStore(remote_url, token) } {
+                run_install_with_store(target_dir, game, channel, version, pk.view_of(), kem_view)
+            }
         }
-        let rep = try {
-            depot.install_or_update(target_dir, game, channel, version, pk.view_of(), kem_view)?
-        } catch {
-            depot.DepotError { msg } => { err_line("error: ${msg}"); return 1u8 }
+        .None => {
+            let store_dir = store_opt ?? "."
+            provide { depot.LocalFsStore(store_dir) } {
+                run_install_with_store(target_dir, game, channel, version, pk.view_of(), kem_view)
+            }
         }
-        out_line("Installed ${game}@${version} [${channel}] -> ${target_dir}")
-        out_line("  Signature:  ML-DSA-65 verified")
-        out_line("  Files:      ${rep.files_written} written, ${rep.files_unchanged} unchanged, ${rep.files_removed} pruned")
-        out_line("  Transfer:   ${rep.chunks_fetched} chunks fetched (${rep.bytes_downloaded} bytes downloaded, ${rep.bytes_reused} bytes reused)")
-        0u8
     }
 }
 
-fn cmd_verify(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, pqcrypto.Crypto } {
+fn run_verify_with_store(
+    target_dir: str,
+    game: str,
+    channel: str,
+    version: str,
+    pk: [u8]
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, pqcrypto.Crypto, depot.ChunkStore } {
+    let rep = try {
+        depot.verify_install(target_dir, game, channel, version, pk)?
+    } catch {
+        depot.DepotError { msg } => { err_line("error: ${msg}"); return 1u8 }
+    }
+    if rep.ok {
+        out_line("OK: ${game}@${version} verified (${rep.files_ok} files intact, ML-DSA-65 signature valid)")
+        0u8
+    } else {
+        err_line("FAILED: ${rep.files_ok} ok, ${rep.files_corrupted} corrupted, ${rep.files_missing} missing")
+        1u8
+    }
+}
+
+fn cmd_verify(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, pqcrypto.Crypto, http.Client } {
     if args.len() < 2u64 {
-        err_line("error: usage: og verify <target_dir> --store <path> --game <slug> --pub-key <pub.hex>")
+        err_line("error: usage: og verify <target_dir> (--store <path> | --remote <url>) --game <slug> --pub-key <pub.hex>")
         return 2u8
     }
     let target_dir = args[1u64].clone()
-    let store_dir = match find_flag(args, "--store") {
-        .Some(v) => v,
-        .None => { err_line("error: missing --store <path>"); return 2u8 }
+    let store_opt = find_flag(args, "--store")
+    let remote_opt = find_flag(args, "--remote")
+    let token = find_flag(args, "--token") ?? ""
+    if store_opt.is_none() && remote_opt.is_none() {
+        err_line("error: specify either --store <path> or --remote <url>")
+        return 2u8
     }
     let game = match find_flag(args, "--game") {
         .Some(v) => v,
@@ -293,24 +367,23 @@ fn cmd_verify(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, pqcrypto.Cry
         depot.DepotError { msg } => { err_line("error: ${msg}"); return 1u8 }
     }
 
-    provide { depot.LocalFsStore(store_dir) } {
-        let rep = try {
-            depot.verify_install(target_dir, game, channel, version, pk.view_of())?
-        } catch {
-            depot.DepotError { msg } => { err_line("error: ${msg}"); return 1u8 }
+    match remote_opt {
+        .Some(remote_url) => {
+            provide { depot_http.HttpStore(remote_url, token) } {
+                run_verify_with_store(target_dir, game, channel, version, pk.view_of())
+            }
         }
-        if rep.ok {
-            out_line("OK: ${game}@${version} verified (${rep.files_ok} files intact, ML-DSA-65 signature valid)")
-            0u8
-        } else {
-            err_line("FAILED: ${rep.files_ok} ok, ${rep.files_corrupted} corrupted, ${rep.files_missing} missing")
-            1u8
+        .None => {
+            let store_dir = store_opt ?? "."
+            provide { depot.LocalFsStore(store_dir) } {
+                run_verify_with_store(target_dir, game, channel, version, pk.view_of())
+            }
         }
     }
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, pqcrypto.Native, pqcrypto.OpenSsl } {
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), pqcrypto.Native, pqcrypto.OpenSsl } {
         let args = std.os.args()
         if args.len() == 0u64 {
             print_usage()

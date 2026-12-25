@@ -313,6 +313,7 @@ pub layer OpenGamesApp: http.App needs { sql.Db, pqcrypto.Crypto, Authority, dep
         b.add(.Get, "/api/checkout/intent/{id}", 34u32)?
         b.add(.Post, "/api/webhooks/payments/{slug}", 35u32)?
         // Depot Broker
+        b.add(.Head, "/api/depot/chunks/{stored_id}", 39u32)?
         b.add(.Put, "/api/depot/chunks/{stored_id}", 40u32)?
         b.add(.Get, "/api/depot/chunks/{stored_id}", 41u32)?
         b.add(.Put, "/api/depot/{slug}/{channel}/{version}/manifest", 42u32)?
@@ -428,6 +429,19 @@ pub layer OpenGamesApp: http.App needs { sql.Db, pqcrypto.Crypto, Authority, dep
                 match try process_payment_webhook(slug, sig, req.body_bytes()) {
                     .Ok(res) => http.Response.json(200u16, res),
                     .Err(e) => err_resp(e),
+                }
+            }
+            39u32 => {
+                let stored_id = req.param(0u64) ?? ""
+                let exists = try {
+                    depot.ChunkStore.has_chunk(stored_id)?
+                } catch {
+                    _ => false
+                }
+                if exists {
+                    http.Response.empty(200u16)
+                } else {
+                    http.Response.empty(404u16)
                 }
             }
             40u32 => handle_put_chunk(req),

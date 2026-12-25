@@ -1,0 +1,134 @@
+namespace sdk;
+
+// Offline C-ABI SDK for game engines (Unreal, Unity, Godot, C++, Rust, Blood).
+// Verifies Open Games ML-DSA-65 signed EntitlementTickets with zero network calls
+// and zero kernel-level DRM.
+
+@derive(std.Json)
+pub struct TicketBundle {
+    pub ticket_json: str
+    pub ticket_sig_hex: str
+}
+
+/// Returns the Open Games SDK ABI version (0x00010000 = 1.0.0).
+@export("og_sdk_version")
+pub fn og_sdk_version() -> u32 {
+    65536u32
+}
+
+/// Core ticket verification helper usable directly from Blood or via C-ABI exports.
+/// Returns:
+///   1  = valid ML-DSA-65 signature, active ticket, and matching game_slug (when non-empty)
+///   0  = invalid signature, revoked ticket (`active == false`), or game_slug mismatch
+///  -1  = malformed UTF-8, hex, or JSON input
+pub fn verify_ticket_internal(
+    authority_pub_hex: str,
+    ticket_json: str,
+    sig_hex: str,
+    expected_game_slug: str
+) -> i32 needs { pqcrypto.Crypto } {
+    let pub_bytes = try {
+        pqcrypto.hex_decode(authority_pub_hex.trim())?
+    } catch {
+        _ => return -1i32
+    }
+    let sig_bytes = try {
+        pqcrypto.hex_decode(sig_hex.trim())?
+    } catch {
+        _ => return -1i32
+    }
+    let ticket = try {
+        std.json.decode<core.EntitlementTicket>(ticket_json)?
+    } catch {
+        _ => return -1i32
+    }
+    if !ticket.active {
+        return 0i32
+    }
+    if !expected_game_slug.is_empty() && ticket.game_slug != expected_game_slug {
+        return 0i32
+    }
+    let msg_bytes = std.bytes.of_str(ticket_json)
+    let ok = try {
+        pqcrypto.Crypto.mldsa65_verify(pub_bytes.view_of(), msg_bytes.view_of(), sig_bytes.view_of())?
+    } catch {
+        _ => return 0i32
+    }
+    if ok { 1i32 } else { 0i32 }
+}
+
+/// C-ABI export: verify an ML-DSA-65 signed entitlement ticket for any game.
+@export("og_verify_ticket")
+pub fn og_verify_ticket(
+    authority_pub_hex: [u8],
+    ticket_json: [u8],
+    sig_hex: [u8]
+) -> i32 {
+    let pub_s = try { std.text.from_utf8_slice(authority_pub_hex)? } catch { _ => return -1i32 }
+    let t_s = try { std.text.from_utf8_slice(ticket_json)? } catch { _ => return -1i32 }
+    let sig_s = try { std.text.from_utf8_slice(sig_hex)? } catch { _ => return -1i32 }
+    provide { pqcrypto.Native, pqcrypto.OpenSsl } {
+        verify_ticket_internal(pub_s, t_s, sig_s, "")
+    }
+}
+
+/// C-ABI export: verify an ML-DSA-65 signed entitlement ticket bound to `expected_game_slug`.
+@export("og_verify_ticket_for_game")
+pub fn og_verify_ticket_for_game(
+    authority_pub_hex: [u8],
+    ticket_json: [u8],
+    sig_hex: [u8],
+    expected_game_slug: [u8]
+) -> i32 {
+    let pub_s = try { std.text.from_utf8_slice(authority_pub_hex)? } catch { _ => return -1i32 }
+    let t_s = try { std.text.from_utf8_slice(ticket_json)? } catch { _ => return -1i32 }
+    let sig_s = try { std.text.from_utf8_slice(sig_hex)? } catch { _ => return -1i32 }
+    let slug_s = try { std.text.from_utf8_slice(expected_game_slug)? } catch { _ => return -1i32 }
+    provide { pqcrypto.Native, pqcrypto.OpenSsl } {
+        verify_ticket_internal(pub_s, t_s, sig_s, slug_s)
+    }
+}
+
+test "sdk c-abi offline ml-dsa-65 entitlement verification" {
+    provide { pqcrypto.Native, pqcrypto.OpenSsl } {
+        assert og_sdk_version() == 65536u32
+
+        let kp = pqcrypto.Crypto.mldsa65_keygen()?
+        let pub_hex = pqcrypto.hex_encode(kp.public_key.view_of())
+
+        let ticket = core.EntitlementTicket {
+            game_slug: "starfall-zero"
+            user_id: "42"
+            rail: core.PaymentRail.ExternalWebhook
+            issued_at_unix: 1798156800u64
+            active: true
+        }
+        let ticket_json = std.json.encode(ticket)
+        let sig = core.sign_entitlement(kp.secret_key.view_of(), ticket)?
+        let sig_hex = pqcrypto.hex_encode(sig.view_of())
+
+        let pub_b = std.bytes.of_str(pub_hex)
+        let t_b = std.bytes.of_str(ticket_json)
+        let sig_b = std.bytes.of_str(sig_hex)
+        let good_slug = std.bytes.of_str("starfall-zero")
+        let wrong_slug = std.bytes.of_str("other-game")
+
+        assert og_verify_ticket(pub_b.view_of(), t_b.view_of(), sig_b.view_of()) == 1i32
+        assert og_verify_ticket_for_game(pub_b.view_of(), t_b.view_of(), sig_b.view_of(), good_slug.view_of()) == 1i32
+        assert og_verify_ticket_for_game(pub_b.view_of(), t_b.view_of(), sig_b.view_of(), wrong_slug.view_of()) == 0i32
+
+        // Revoked ticket (active: false) must return 0 even with a valid signature!
+        let revoked = core.EntitlementTicket {
+            game_slug: "starfall-zero"
+            user_id: "42"
+            rail: core.PaymentRail.ExternalWebhook
+            issued_at_unix: 1798156800u64
+            active: false
+        }
+        let rev_json = std.json.encode(revoked)
+        let rev_sig = core.sign_entitlement(kp.secret_key.view_of(), revoked)?
+        let rev_b = std.bytes.of_str(rev_json)
+        let rev_sig_b = std.bytes.of_str(pqcrypto.hex_encode(rev_sig.view_of()))
+        assert og_verify_ticket_for_game(pub_b.view_of(), rev_b.view_of(), rev_sig_b.view_of(), good_slug.view_of()) == 0i32
+    }
+}

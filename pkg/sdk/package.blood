@@ -1,0 +1,14 @@
+Package {
+    name: "sdk"
+    deps: [
+        Dep { name: "core", allow_ffi: true }
+        Dep { name: "pqcrypto", allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "og_sdk_version"
+            "og_verify_ticket"
+            "og_verify_ticket_for_game"
+        ]
+    }
+}

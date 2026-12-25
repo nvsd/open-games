@@ -687,18 +687,52 @@ pub fn install_or_update(
             }
         }
 
-        let assembled = std.bytes.Bytes.with_capacity(f.size)
+        let parent = try {
+            std.path.parent(dest)?
+        } catch {
+            _ => target_dir.clone()
+        }
+        try {
+            std.sys.Fs.make_dir_all(parent)?
+        } catch {
+            _ => fail DepotError { msg: "failed to create parent directory: ${parent}" }
+        }
+
+        // Stream chunks directly into a temp file with executable permissions (0755 vs 0644),
+        // keeping memory usage O(single chunk) even for 50-100+ GB game builds.
+        let tmp_dest = "${dest}.og.tmp"
+        let mode: u32 = if f.executable { 493u32 } else { 420u32 }
+        let fd = try {
+            std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp_dest), std.sys.OpenHow.Truncate, mode)?
+        } catch {
+            _ => fail DepotError { msg: "failed to open temp file for streaming write: ${tmp_dest}" }
+        }
+        let written_bytes: u64 = 0u64
+
         for ch in f.chunks {
             match local_chunks.get_view(ch.plain_sha256) {
                 .Some(local_bytes) => {
-                    assembled.push_bytes(local_bytes.view_of())
+                    try {
+                        std.sys.Fs.write_all(fd, local_bytes.view_of())?
+                    } catch {
+                        _ => {
+                            std.sys.Fs.close_quiet(move fd)
+                            try { std.sys.Fs.remove(tmp_dest)? } catch { _ => {} }
+                            fail DepotError { msg: "failed writing reused chunk to ${tmp_dest}" }
+                        }
+                    }
+                    written_bytes = written_bytes + local_bytes.len()
                     bytes_reused = bytes_reused + ch.raw_len
                 }
                 .None => {
                     let stored = try {
                         ChunkStore.get_chunk(ch.stored_id)?
                     } catch {
-                        _ => fail DepotError { msg: "missing chunk ${ch.stored_id} for ${f.rel_path}" }
+                        _ => {
+                            std.sys.Fs.close_quiet(move fd)
+                            try { std.sys.Fs.remove(tmp_dest)? } catch { _ => {} }
+                            fail DepotError { msg: "missing chunk ${ch.stored_id} for ${f.rel_path}" }
+                        }
                     }
                     bytes_downloaded = bytes_downloaded + stored.len()
                     chunks_fetched = chunks_fetched + 1u64
@@ -711,38 +745,48 @@ pub fn install_or_update(
                         .Some(ref_s) => .Some(ref_s),
                         .None => .None,
                     }
-                    let raw_chunk = decode_chunk_payload(
-                        stored.view_of(),
-                        ch.plain_sha256,
-                        ch.raw_len,
-                        ch.compressed,
-                        key_view,
-                        salt_view
-                    )?
-                    assembled.push_bytes(raw_chunk.view_of())
+                    let raw_chunk = try {
+                        decode_chunk_payload(
+                            stored.view_of(),
+                            ch.plain_sha256,
+                            ch.raw_len,
+                            ch.compressed,
+                            key_view,
+                            salt_view
+                        )?
+                    } catch {
+                        e => {
+                            std.sys.Fs.close_quiet(move fd)
+                            try { std.sys.Fs.remove(tmp_dest)? } catch { _ => {} }
+                            fail e
+                        }
+                    }
+                    try {
+                        std.sys.Fs.write_all(fd, raw_chunk.view_of())?
+                    } catch {
+                        _ => {
+                            std.sys.Fs.close_quiet(move fd)
+                            try { std.sys.Fs.remove(tmp_dest)? } catch { _ => {} }
+                            fail DepotError { msg: "failed writing chunk to ${tmp_dest}" }
+                        }
+                    }
+                    written_bytes = written_bytes + raw_chunk.len()
                 }
             }
         }
 
-        let final_hash = try {
-            pqcrypto.sha256_hex(assembled.view_of())?
-        } catch {
-            _ => fail DepotError { msg: "sha256 failed on assembled file" }
-        }
-        if final_hash != f.file_sha256 {
-            fail DepotError { msg: "assembled file hash mismatch for ${f.rel_path}" }
-        }
-
-        let parent = try {
-            std.path.parent(dest)?
-        } catch {
-            _ => target_dir.clone()
+        std.sys.Fs.close_quiet(move fd)
+        if written_bytes != f.size {
+            try { std.sys.Fs.remove(tmp_dest)? } catch { _ => {} }
+            fail DepotError { msg: "assembled size mismatch for ${f.rel_path}: expected ${f.size}, got ${written_bytes}" }
         }
         try {
-            std.sys.Fs.make_dir_all(parent)?
-            std.sys.Fs.write_atomic(dest, assembled.view_of())?
+            std.sys.Fs.rename(tmp_dest, dest)?
         } catch {
-            _ => fail DepotError { msg: "failed to write installed file: ${dest}" }
+            _ => {
+                try { std.sys.Fs.remove(tmp_dest)? } catch { _ => {} }
+                fail DepotError { msg: "failed atomic rename into ${dest}" }
+            }
         }
         files_written = files_written + 1u64
     }

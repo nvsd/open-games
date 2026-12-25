@@ -13,11 +13,13 @@ An open-source, **0%-developer-cut** Steam replacement built end-to-end in [Bloo
 
 ## Workspace Layout
 
-- [`pkg/pqcrypto`](pkg/pqcrypto) — Post-quantum cryptography service (`ML-DSA-65`, `X25519MLKEM768`, `AES-256-GCM`, `SHA-256`, CSPRNG) backed by audited OpenSSL over C FFI.
+- [`pkg/pqcrypto`](pkg/pqcrypto) — Post-quantum cryptography service (`ML-DSA-65`, `X25519MLKEM768`, `AES-256-GCM`, `SHA-256`, `HMAC-SHA256`, `PBKDF2-SHA256`, CSPRNG) backed by audited OpenSSL over C FFI.
 - [`pkg/core`](pkg/core) — Shared domain models, game listings, and PQ-signed entitlement tickets.
-- [`pkg/depot`](pkg/depot) — FastCDC content-defined chunker, Zstandard packer, `binfmt` PE/ELF/Mach-O binary inspector, DRM (`X25519MLKEM768` + `AES-256-GCM`) & DRM-free engine, `ML-DSA-65` manifest signing, and delta patcher.
-- [`apps/cli`](apps/cli) — `og` developer & power-user CLI (`keygen`, `inspect`, `push`, `install`, `verify`).
-- [`apps/server`](apps/server) — All-Blood HTTP API server: auth (PBKDF2-SHA256 + bearer sessions + device `X25519MLKEM768` keys), catalog & verified-owner reviews, ML-DSA-65 signed entitlements, Model B payments (Free/PWYW, single-use redeem keys, HMAC-SHA256 external payment webhooks with refund revocation), HTTP depot/chunk broker, and Discord owner role-sync.
+- [`pkg/depot`](pkg/depot) — FastCDC content-defined chunker, Zstandard packer, `binfmt` PE/ELF/Mach-O binary inspector, DRM (`X25519MLKEM768` + `AES-256-GCM`) & DRM-free engine, `ML-DSA-65` manifest signing, and streaming O(1)-RAM delta patcher.
+- [`pkg/depot_http`](pkg/depot_http) — Remote HTTP `depot.ChunkStore` client for talking to `apps/server` or any compatible depot/R2 broker.
+- [`pkg/sdk`](pkg/sdk) — C-ABI shared library (`libopengames`) + generated C header (`opengames.h`) for offline `ML-DSA-65` entitlement verification from any game engine (Unreal, Unity, Godot, C++, Rust, Blood).
+- [`apps/cli`](apps/cli) — `og` developer & power-user CLI (`keygen`, `inspect`, `push`, `install`, `verify`) supporting both local (`--store`) and remote (`--remote` + `--token`) depots.
+- [`apps/server`](apps/server) — All-Blood HTTP API server: auth (PBKDF2-SHA256 + bearer sessions + device `X25519MLKEM768` keys), catalog & verified-owner reviews, ML-DSA-65 signed entitlements, Model B payments (Free/PWYW, single-use redeem keys, HMAC-SHA256 external payment webhooks with refund revocation), HTTP depot/chunk broker (`HEAD`/`PUT`/`GET`), and Discord owner role-sync.
 - [`apps/launcher`](apps/launcher) — Native GPU desktop launcher built with Blood `pkg/ui`.
 
 ## Development
@@ -30,6 +32,8 @@ blood check
 blood test
 blood build cli.main -o target/og
 blood build server.main -o target/og-server
+blood build launcher.main -o target/og-launcher
+blood build sdk --emit cdylib --emit-header target/opengames.h -o target/libopengames.dylib
 ```
 
 ### Running the Server

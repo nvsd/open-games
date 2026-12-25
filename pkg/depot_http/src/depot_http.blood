@@ -1,0 +1,122 @@
+namespace depot_http;
+
+fn copy_slice(s: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        out.push(s[i])
+        i = i + 1u64
+    }
+    out
+}
+
+fn trim_trailing_slash(base: str) -> str {
+    if base.ends_with("/") && base.len() > 1u64 {
+        base[0u64..(base.len() - 1u64)].clone()
+    } else {
+        base.clone()
+    }
+}
+
+fn attach_auth(move req: http.ClientRequest, bearer_token: str) -> http.ClientRequest fails { depot.StoreError } {
+    if bearer_token.is_empty() {
+        return req
+    }
+    try {
+        req.with_bearer(bearer_token)?
+    } catch {
+        _ => fail depot.StoreError { msg: "invalid bearer token header" }
+    }
+}
+
+/// Remote HTTP `depot.ChunkStore` talking to an Open Games flagship server (`apps/server`)
+/// or any compatible depot/R2 broker.
+pub layer HttpStore(base_url: str, bearer_token: str): depot.ChunkStore needs { http.Client } {
+    fn has_chunk(id: str) -> bool fails { depot.StoreError } {
+        let base = trim_trailing_slash(base_url)
+        let req = attach_auth(http.ClientRequest.head("${base}/api/depot/chunks/${id}"), bearer_token)?
+        let resp = try {
+            http.Client.execute(req)?
+        } catch {
+            _ => fail depot.StoreError { msg: "HEAD chunk failed for ${id}" }
+        }
+        resp.status == 200u16
+    }
+
+    fn put_chunk(id: str, data: [u8]) fails { depot.StoreError } {
+        let base = trim_trailing_slash(base_url)
+        let body = copy_slice(data)
+        let req0 = http.ClientRequest.put("${base}/api/depot/chunks/${id}")
+            .with_bytes_body(move body)
+        let req = attach_auth(move req0, bearer_token)?
+        let resp = try {
+            http.Client.execute(req)?
+        } catch {
+            _ => fail depot.StoreError { msg: "PUT chunk network error for ${id}" }
+        }
+        if !resp.is_ok() {
+            fail depot.StoreError { msg: "PUT chunk rejected (${resp.status}) for ${id}" }
+        }
+    }
+
+    fn get_chunk(id: str) -> Vec<u8> fails { depot.StoreError } {
+        let base = trim_trailing_slash(base_url)
+        let req0 = http.ClientRequest.get("${base}/api/depot/chunks/${id}")
+            .with_max_response_bytes(64u64 * 1024u64 * 1024u64)
+        let req = attach_auth(move req0, bearer_token)?
+        let resp = try {
+            http.Client.execute(req)?
+        } catch {
+            _ => fail depot.StoreError { msg: "GET chunk network error for ${id}" }
+        }
+        if !resp.is_ok() {
+            fail depot.StoreError { msg: "GET chunk failed (${resp.status}) for ${id}" }
+        }
+        copy_slice(resp.bytes())
+    }
+
+    fn put_manifest(game: str, channel: str, version: str, data: [u8]) fails { depot.StoreError } {
+        let base = trim_trailing_slash(base_url)
+        let body = copy_slice(data)
+        let req0 = http.ClientRequest.put("${base}/api/depot/${game}/${channel}/${version}/manifest")
+            .with_bytes_body(move body)
+        let req = attach_auth(move req0, bearer_token)?
+        let resp = try {
+            http.Client.execute(req)?
+        } catch {
+            _ => fail depot.StoreError { msg: "PUT manifest network error for ${game}/${channel}/${version}" }
+        }
+        if !resp.is_ok() {
+            fail depot.StoreError { msg: "PUT manifest rejected (${resp.status}) for ${game}/${channel}/${version}" }
+        }
+    }
+
+    fn get_manifest(game: str, channel: str, version: str) -> Vec<u8> fails { depot.StoreError } {
+        let base = trim_trailing_slash(base_url)
+        let req0 = http.ClientRequest.get("${base}/api/depot/${game}/${channel}/${version}/manifest")
+            .with_max_response_bytes(32u64 * 1024u64 * 1024u64)
+        let req = attach_auth(move req0, bearer_token)?
+        let resp = try {
+            http.Client.execute(req)?
+        } catch {
+            _ => fail depot.StoreError { msg: "GET manifest network error for ${game}/${channel}/${version}" }
+        }
+        if !resp.is_ok() {
+            fail depot.StoreError { msg: "GET manifest failed (${resp.status}) for ${game}/${channel}/${version}" }
+        }
+        copy_slice(resp.bytes())
+    }
+}
+
+test "http chunk store get_chunk and get_manifest over stub client" {
+    provide { http.Client.Stub(.empty()), HttpStore("http://local", "og_tok") } {
+        http.ClientStubCtrl.on_get("/api/depot/chunks/abc123", 200u16, "chunk-bytes")
+        http.ClientStubCtrl.on_get("/api/depot/starfall/main/latest/manifest", 200u16, r#"{"sig_alg":"ML-DSA-65"}"#)
+
+        let ch = depot.ChunkStore.get_chunk("abc123")?
+        assert std.text.from_utf8(ch)? == "chunk-bytes"
+
+        let mf = depot.ChunkStore.get_manifest("starfall", "main", "latest")?
+        assert std.text.from_utf8(mf)?.contains("ML-DSA-65")
+    }
+}

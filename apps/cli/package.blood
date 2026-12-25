@@ -5,5 +5,7 @@ Package {
         Dep { name: "core", allow_ffi: true }
         Dep { name: "pqcrypto", allow_ffi: true }
         Dep { name: "depot", allow_ffi: true }
+        Dep { name: "depot_http", allow_ffi: true, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }

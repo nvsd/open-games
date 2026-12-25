@@ -3,6 +3,8 @@ Workspace {
         "pkg/pqcrypto"
         "pkg/core"
         "pkg/depot"
+        "pkg/depot_http"
+        "pkg/sdk"
         "apps/cli"
         "apps/server"
         "apps/launcher"
