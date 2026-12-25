@@ -1,0 +1,150 @@
+namespace server;
+
+@derive(std.Json, Eq, Show)
+pub struct DiscordOAuthUrlRes {
+    pub url: str
+    pub configured: bool
+}
+
+@derive(std.Json)
+pub struct DiscordCallbackReq {
+    pub code: str
+}
+
+@derive(std.Json)
+struct DiscordTokenResp {
+    access_token: str
+}
+
+@derive(std.Json)
+struct DiscordUserResp {
+    id: str
+    username: str
+}
+
+@derive(std.Json)
+struct DiscordWebhookBody {
+    content: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DiscordSyncResult {
+    pub grants: Vec<DiscordRoleGrant>
+    pub live_applied: u64
+}
+
+pub fn get_discord_oauth_url() -> DiscordOAuthUrlRes needs { AppConfig } {
+    let cfg = AppConfig.discord_config()
+    let ok = is_configured_secret(cfg.client_id) && is_configured_secret(cfg.client_secret)
+    let encoded_redir = uri_encode(cfg.redirect_uri, true)
+    let url = "https://discord.com/oauth2/authorize?client_id=${cfg.client_id}&redirect_uri=${encoded_redir}&response_type=code&scope=identify"
+    DiscordOAuthUrlRes { url: move url, configured: ok }
+}
+
+/// Complete Discord OAuth2 code exchange against Discord's API (`POST /api/v10/oauth2/token`
+/// + `GET /api/v10/users/@me`) using credentials loaded from 1Password `.env`, then link
+/// the verified Discord user ID to the authenticated Open Games user.
+pub fn exchange_discord_oauth(
+    user_id: i64,
+    code: str
+) -> UserRow needs { sql.Db, AppConfig, http.Client } fails { ApiErr } {
+    let cfg = AppConfig.discord_config()
+    if !is_configured_secret(cfg.client_id) || !is_configured_secret(cfg.client_secret) {
+        fail api_err(503u16, "discord_not_configured", "set DISCORD_CLIENT_ID and DISCORD_CLIENT_SECRET in 1Password Open Games environment")
+    }
+    if code.is_empty() {
+        fail api_err(400u16, "invalid_code", "OAuth code is required")
+    }
+
+    let form_body = "client_id=${uri_encode(cfg.client_id, true)}&client_secret=${uri_encode(cfg.client_secret, true)}&grant_type=authorization_code&code=${uri_encode(code, true)}&redirect_uri=${uri_encode(cfg.redirect_uri, true)}"
+    let tok_req = try {
+        http.ClientRequest.post("https://discord.com/api/v10/oauth2/token")
+            .with_header("Content-Type", "application/x-www-form-urlencoded")?
+            .with_text_body(form_body)
+    } catch {
+        _ => fail api_err(500u16, "http_error", "failed to build Discord token request")
+    }
+
+    let tok_resp = try {
+        http.Client.execute(tok_req)?.filter_status_ok()?.json<DiscordTokenResp>()?
+    } catch {
+        _ => fail api_err(502u16, "discord_oauth_failed", "Discord token exchange failed")
+    }
+
+    let me_req = try {
+        http.ClientRequest.get("https://discord.com/api/v10/users/@me")
+            .with_bearer(tok_resp.access_token)?
+    } catch {
+        _ => fail api_err(500u16, "http_error", "failed to build Discord user request")
+    }
+
+    let d_user = try {
+        http.Client.execute(me_req)?.filter_status_ok()?.json<DiscordUserResp>()?
+    } catch {
+        _ => fail api_err(502u16, "discord_api_failed", "Discord /users/@me lookup failed")
+    }
+
+    let did = d_user.id.clone()
+    try {
+        sql"UPDATE users SET discord_id = $did WHERE id = $user_id RETURNING id, username, email, discord_id, device_kem_pub_hex"
+            .returning_one<UserRow>()?
+    } catch {
+        _ => fail api_err(500u16, "db_error", "failed to save linked discord_id")
+    }
+}
+
+/// Sync `@Verified Owner` roles for all active entitlements.
+/// When `DISCORD_BOT_TOKEN` is configured (via 1Password `.env`), calls Discord's live
+/// Bot API `PUT /api/v10/guilds/{guild_id}/members/{discord_id}/roles/{role_id}`.
+pub fn sync_discord_owner_roles(user: UserRow) -> DiscordSyncResult needs { sql.Db, AppConfig, http.Client } fails { ApiErr } {
+    if user.discord_id.is_empty() {
+        fail api_err(400u16, "discord_not_linked", "link Discord account first")
+    }
+    let uid = user.id
+    let grants = try {
+        sql"SELECT e.game_slug AS game_slug, u.discord_id AS discord_id, g.discord_guild_id AS guild_id, g.discord_owner_role_id AS role_id FROM entitlements e JOIN users u ON u.id = e.user_id JOIN games g ON g.slug = e.game_slug WHERE e.user_id = $uid AND e.active = 1 AND g.discord_guild_id != '' AND g.discord_owner_role_id != ''"
+            .query_as<DiscordRoleGrant>()?
+    } catch {
+        _ => fail api_err(500u16, "db_error", "role sync query failed")
+    }
+
+    let cfg = AppConfig.discord_config()
+    let live_applied: u64 = 0u64
+    if is_configured_secret(cfg.bot_token) {
+        for gr in grants {
+            let url = "https://discord.com/api/v10/guilds/${gr.guild_id}/members/${gr.discord_id}/roles/${gr.role_id}"
+            let applied = try {
+                let req = http.ClientRequest.put(url)
+                    .with_header("Authorization", "Bot ${cfg.bot_token}")?
+                let resp = http.Client.execute(req)?
+                resp.is_ok()
+            } catch {
+                _ => false
+            }
+            if applied {
+                live_applied = live_applied + 1u64
+            }
+        }
+    }
+
+    DiscordSyncResult { grants: move grants, live_applied: live_applied }
+}
+
+pub fn post_discord_release_notes(
+    webhook_url: str,
+    game_slug: str,
+    channel: str,
+    version: str,
+    changelog: str
+) -> bool needs { http.Client } {
+    let payload = DiscordWebhookBody {
+        content: "**${game_slug} ${version}** (`${channel}`) is now live on Open Games!\n\n${changelog}"
+    }
+    let req = http.ClientRequest.post(webhook_url.clone()).with_json(payload)
+    try {
+        let resp = http.Client.execute(req)?
+        resp.is_ok()
+    } catch {
+        _ => false
+    }
+}

@@ -1,0 +1,18 @@
+namespace server;
+
+/// Rate-limiter capability powered by Blood's zero-cap `pkg/ratelimit` token bucket.
+pub service ApiRateLimit {
+    fn allow_request() -> bool
+}
+
+pub layer TokenBucketRateLimit(move lim: ratelimit.AtomicLimiter): ApiRateLimit needs { std.sys.Clock } {
+    fn allow_request() -> bool {
+        let ts = std.sys.Clock.wall()
+        let now_ns: u64 = if ts.ns < 0i64 { 0u64 } else { ts.ns.to_u64() }
+        lim.allow(now_ns)
+    }
+}
+
+pub layer UnlimitedRateLimit: ApiRateLimit {
+    fn allow_request() -> bool { true }
+}

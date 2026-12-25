@@ -1,0 +1,124 @@
+namespace server;
+
+pub struct R2Config {
+    pub account_id: str
+    pub bucket: str
+    pub access_key_id: str
+    pub secret_access_key: str
+}
+
+pub struct DiscordConfig {
+    pub client_id: str
+    pub client_secret: str
+    pub bot_token: str
+    pub redirect_uri: str
+}
+
+pub struct ServerConfig {
+    pub port: u16
+    pub db_backend: str
+    pub db_path: str
+    pub database_url: str
+    pub store_dir: str
+    pub keys_dir: str
+    pub r2: R2Config
+    pub discord: DiscordConfig
+}
+
+/// Service providing runtime server configuration (loaded from env + 1Password mounted `.env`).
+pub service AppConfig {
+    fn r2_config() -> R2Config
+    fn discord_config() -> DiscordConfig
+}
+
+pub layer StaticConfig(r2: R2Config, discord: DiscordConfig): AppConfig {
+    fn r2_config() -> R2Config {
+        R2Config {
+            account_id: r2.account_id.clone()
+            bucket: r2.bucket.clone()
+            access_key_id: r2.access_key_id.clone()
+            secret_access_key: r2.secret_access_key.clone()
+        }
+    }
+
+    fn discord_config() -> DiscordConfig {
+        DiscordConfig {
+            client_id: discord.client_id.clone()
+            client_secret: discord.client_secret.clone()
+            bot_token: discord.bot_token.clone()
+            redirect_uri: discord.redirect_uri.clone()
+        }
+    }
+}
+
+pub fn parse_dotenv(text: str) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    for raw_line in text.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let eq = try { line.find("=")? } catch { _ => continue }
+        let k = line[0u64..eq].trim()
+        let v_raw = line[(eq + 1u64)..line.len()].trim()
+        let v = if v_raw.len() >= 2u64 && ((v_raw.starts_with("\"") && v_raw.ends_with("\"")) || (v_raw.starts_with("'") && v_raw.ends_with("'"))) {
+            v_raw[1u64..(v_raw.len() - 1u64)].clone()
+        } else {
+            v_raw
+        }
+        if !k.is_empty() {
+            out.insert(move k, move v)
+        }
+    }
+    out
+}
+
+fn env_or_dotenv(name: str, dotenv: Map<str, str>, default_val: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => {
+            if !v.is_empty() { return v }
+        }
+        .None => {}
+    }
+    match dotenv.get_view(name) {
+        .Some(v) => {
+            if !v.is_empty() { return v.to_owned() }
+        }
+        .None => {}
+    }
+    default_val.clone()
+}
+
+pub fn load_server_config() -> ServerConfig needs { std.sys.Env, std.sys.Fs } {
+    let dotenv_txt = try {
+        std.sys.Fs.read_text(".env")?
+    } catch {
+        _ => ""
+    }
+    let dotenv = parse_dotenv(dotenv_txt)
+    let port_str = env_or_dotenv("OG_PORT", dotenv, "8080")
+    let port = try { std.num.parse_u64(port_str)?.to_u16() } catch { _ => 8080u16 }
+
+    ServerConfig {
+        port: port
+        db_backend: env_or_dotenv("OG_DB_BACKEND", dotenv, "sqlite")
+        db_path: env_or_dotenv("OG_DB_PATH", dotenv, "./data/open-games.db")
+        database_url: env_or_dotenv("DATABASE_URL", dotenv, "")
+        store_dir: env_or_dotenv("OG_STORE_DIR", dotenv, "./data/store")
+        keys_dir: env_or_dotenv("OG_KEYS_DIR", dotenv, "./data/keys")
+        r2: R2Config {
+            account_id: env_or_dotenv("R2_ACCOUNT_ID", dotenv, "")
+            bucket: env_or_dotenv("R2_BUCKET", dotenv, "open-games-depots")
+            access_key_id: env_or_dotenv("R2_ACCESS_KEY_ID", dotenv, "")
+            secret_access_key: env_or_dotenv("R2_SECRET_ACCESS_KEY", dotenv, "")
+        }
+        discord: DiscordConfig {
+            client_id: env_or_dotenv("DISCORD_CLIENT_ID", dotenv, "")
+            client_secret: env_or_dotenv("DISCORD_CLIENT_SECRET", dotenv, "")
+            bot_token: env_or_dotenv("DISCORD_BOT_TOKEN", dotenv, "")
+            redirect_uri: env_or_dotenv("DISCORD_REDIRECT_URI", dotenv, "http://127.0.0.1:8080/api/discord/callback")
+        }
+    }
+}
+
+pub fn is_configured_secret(val: str) -> bool {
+    !val.is_empty() && !val.starts_with("REPLACE_WITH_")
+}

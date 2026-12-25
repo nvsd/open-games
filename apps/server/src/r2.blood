@@ -1,0 +1,115 @@
+namespace server;
+
+@derive(std.Json, Eq, Show)
+pub struct PresignedUrlRes {
+    pub url: str
+    pub method: str
+    pub expires_secs: u64
+    pub backend: str
+}
+
+fn is_unreserved_uri_byte(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) ||
+    (b >= 97u8 && b <= 122u8) ||
+    (b >= 48u8 && b <= 57u8) ||
+    b == 45u8 || b == 95u8 || b == 46u8 || b == 126u8
+}
+
+fn hex_upper(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 55u8 + n }
+}
+
+fn uri_encode(s: str, encode_slash: bool) -> str {
+    let raw = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(raw.len() * 2u64)
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw[i]
+        if is_unreserved_uri_byte(b) || (!encode_slash && b == 47u8) {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37u8) // '%'
+            out.push_byte(hex_upper(b >> 4u8))
+            out.push_byte(hex_upper(b & 15u8))
+        }
+        i = i + 1u64
+    }
+    try { out.to_str()? } catch { _ => "" }
+}
+
+fn hmac_bytes(key: [u8], msg: str) -> Vec<u8> needs { pqcrypto.Crypto } fails { pqcrypto.CryptoError } {
+    let m = std.bytes.of_str(msg)
+    pqcrypto.Crypto.hmac_sha256(key, m.view_of())?
+}
+
+/// Generate a spec-compliant AWS Signature Version 4 presigned URL for Cloudflare R2
+/// (`region = "auto"`, `service = "s3"`, `UNSIGNED-PAYLOAD`) using audited OpenSSL HMAC-SHA256.
+pub fn presign_r2_url(
+    cfg: R2Config,
+    method: str,
+    object_key: str,
+    amz_date: str,
+    expires_secs: u64
+) -> str needs { pqcrypto.Crypto } fails { ApiErr } {
+    if !is_configured_secret(cfg.account_id) || !is_configured_secret(cfg.access_key_id) || !is_configured_secret(cfg.secret_access_key) {
+        fail api_err(400u16, "r2_not_configured", "R2 credentials not configured")
+    }
+    if amz_date.len() < 8u64 {
+        fail api_err(400u16, "invalid_date", "amz_date must be YYYYMMDDTHHMMSSZ")
+    }
+    let date_stamp = amz_date[0u64..8u64].clone()
+    let host = "${cfg.account_id}.r2.cloudflarestorage.com"
+    let canonical_uri = "/${uri_encode(cfg.bucket, true)}/${uri_encode(object_key, false)}"
+    let scope = "${date_stamp}/auto/s3/aws4_request"
+    let cred = uri_encode("${cfg.access_key_id}/${scope}", true)
+
+    // Canonical query string (lexicographically sorted by parameter name).
+    let canonical_qs = "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=${cred}&X-Amz-Date=${amz_date}&X-Amz-Expires=${expires_secs}&X-Amz-SignedHeaders=host"
+    let canonical_headers = "host:${host}\n"
+    let canonical_request = "${method}\n${canonical_uri}\n${canonical_qs}\n${canonical_headers}\nhost\nUNSIGNED-PAYLOAD"
+
+    let req_bytes = std.bytes.of_str(canonical_request)
+    let req_hash = try { pqcrypto.sha256_hex(req_bytes.view_of())? } catch {
+        _ => fail api_err(500u16, "crypto_error", "sigv4 sha256 failed")
+    }
+    let string_to_sign = "AWS4-HMAC-SHA256\n${amz_date}\n${scope}\n${req_hash}"
+
+    let sig_hex = try {
+        let k_secret = std.bytes.of_str("AWS4${cfg.secret_access_key}")
+        let k_date = hmac_bytes(k_secret.view_of(), date_stamp)?
+        let k_region = hmac_bytes(k_date.view_of(), "auto")?
+        let k_service = hmac_bytes(k_region.view_of(), "s3")?
+        let k_signing = hmac_bytes(k_service.view_of(), "aws4_request")?
+        let sig = hmac_bytes(k_signing.view_of(), string_to_sign)?
+        pqcrypto.hex_encode(sig.view_of())
+    } catch {
+        _ => fail api_err(500u16, "crypto_error", "sigv4 hmac failed")
+    }
+
+    "https://${host}${canonical_uri}?${canonical_qs}&X-Amz-Signature=${sig_hex}"
+}
+
+pub fn presign_chunk(
+    method: str,
+    stored_id: str,
+    expires_secs: u64
+) -> PresignedUrlRes needs { AppConfig, pqcrypto.Crypto } fails { ApiErr } {
+    let cfg = AppConfig.r2_config()
+    if is_configured_secret(cfg.account_id) && is_configured_secret(cfg.access_key_id) && is_configured_secret(cfg.secret_access_key) {
+        let prefix = if stored_id.len() >= 2u64 { stored_id[0u64..2u64].clone() } else { "00" }
+        let obj_key = "objects/${prefix}/${stored_id}"
+        let url = presign_r2_url(cfg, method, obj_key, "20261225T090000Z", expires_secs)?
+        return PresignedUrlRes {
+            url: move url
+            method: method.clone()
+            expires_secs: expires_secs
+            backend: "r2"
+        }
+    }
+    PresignedUrlRes {
+        url: "/api/depot/chunks/${stored_id}"
+        method: method.clone()
+        expires_secs: expires_secs
+        backend: "local"
+    }
+}

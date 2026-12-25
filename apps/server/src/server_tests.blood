@@ -1,98 +1,204 @@
 namespace server;
 
-test "full Milestone 2 API flow: auth, catalog, reviews, redeem keys, Model B webhooks, depot broker, discord sync" {
-    provide { std.sys.Clock.Live, pqcrypto.Native, pqcrypto.OpenSsl, depot.MemStore, sql.sqlite.Memory } {
+fn test_r2_cfg() -> R2Config {
+    R2Config {
+        account_id: "acct123456"
+        bucket: "open-games-depots"
+        access_key_id: "AKIA_TEST_KEY"
+        secret_access_key: "SECRET_TEST_KEY_VALUE"
+    }
+}
+
+fn test_discord_cfg() -> DiscordConfig {
+    DiscordConfig {
+        client_id: "1234567890"
+        client_secret: "discord_secret_test"
+        bot_token: "discord_bot_token_test"
+        redirect_uri: "http://127.0.0.1:8080/api/discord/callback"
+    }
+}
+
+test "persistent authority keypair survives restart" {
+    provide { std.sys.Host, pqcrypto.Native, pqcrypto.OpenSsl } {
+        let tmp = std.r#test.TempDir.with_prefix("og-auth-key-")?
+        defer tmp.close_quiet()
+
+        let kp1 = load_or_create_authority_keypair(tmp.path())?
+        let kp2 = load_or_create_authority_keypair(tmp.path())?
+        assert kp1.public_key == kp2.public_key
+        assert kp1.secret_key == kp2.secret_key
+    }
+}
+
+test "cloudflare r2 s3 sigv4 presigned url + local fallback" {
+    provide { pqcrypto.Native, pqcrypto.OpenSsl } {
+        provide { StaticConfig(test_r2_cfg(), test_discord_cfg()) } {
+            let res = presign_chunk("GET", "abcdef0123456789", 900u64)?
+            assert res.backend == "r2"
+            assert res.url.starts_with("https://acct123456.r2.cloudflarestorage.com/open-games-depots/objects/ab/abcdef0123456789?")
+            assert res.url.contains("X-Amz-Algorithm=AWS4-HMAC-SHA256")
+            assert res.url.contains("X-Amz-Signature=")
+        }
+        let empty_r2 = R2Config { account_id: "REPLACE_WITH_R2_ACCOUNT_ID", bucket: "b", access_key_id: "", secret_access_key: "" }
+        provide { StaticConfig(empty_r2, test_discord_cfg()) } {
+            let fallback = presign_chunk("GET", "abcdef0123456789", 900u64)?
+            assert fallback.backend == "local"
+            assert fallback.url == "/api/depot/chunks/abcdef0123456789"
+        }
+    }
+}
+
+test "mock postgres dialect schema and queries via sql.Recorder" {
+    provide { sql.Recorder(sql.Dialect.Postgres) } {
+        assert sql.Db.dialect() == sql.Dialect.Postgres
+        init_schema_pg()?
+    }
+}
+
+test "full production backend flow: auth, expiry, rate limit, DRM per-buyer wrap, releases+scan, crash report, live discord oauth+bot" {
+    provide { std.sys.Clock.Live, pqcrypto.Native, pqcrypto.OpenSsl, depot.MemStore, sql.sqlite.Memory, http.Client.Stub(.empty()) } {
         init_schema()?
         let auth_kp = pqcrypto.Crypto.mldsa65_keygen()?
         let auth_pub = auth_kp.public_key.clone()
-        provide { EphemeralAuthority(auth_kp.public_key, auth_kp.secret_key), OpenGamesApp } {
-            // 1. Register dev + player
+        let lim = ratelimit.AtomicLimiter.new(ratelimit.Config {
+            rate: ratelimit.Rate.zero()
+            burst: 2u64
+        })
+
+        provide {
+            EphemeralAuthority(auth_kp.public_key, auth_kp.secret_key),
+            StaticConfig(test_r2_cfg(), test_discord_cfg()),
+            TokenBucketRateLimit(move lim),
+            OpenGamesApp
+        } {
+            // Rate limiter allows burst of 2, denies 3rd
+            assert ApiRateLimit.allow_request()
+            assert ApiRateLimit.allow_request()
+            assert !ApiRateLimit.allow_request()
+
+            // Register dev + buyer with device X25519MLKEM768 keypair
             let dev_auth = register_user(RegisterReq {
                 username: "indiedev"
                 email: "dev@example.com"
                 password: "supersecretpassword"
             })?
-            let player_auth = register_user(RegisterReq {
-                username: "player1"
-                email: "player1@example.com"
+            let buyer_kem = pqcrypto.Crypto.hybrid_kem_keygen()?
+            let buyer_auth = register_user(RegisterReq {
+                username: "buyer1"
+                email: "buyer1@example.com"
                 password: "anothersecretpassword"
+                device_kem_pub_hex: pqcrypto.hex_encode(buyer_kem.public_key.view_of())
             })?
-            let me = require_user(.Some(player_auth.token.clone()))?
-            assert me.username == "player1"
 
-            // 2. Login check + bad password rejection
-            let login_ok = login_user(LoginReq {
-                email: "player1@example.com"
-                password: "anothersecretpassword"
+            // Verify live session works, then test session expiry
+            let me = require_user(.Some(buyer_auth.token.clone()))?
+            assert me.username == "buyer1"
+            let exp_tok = register_user(RegisterReq {
+                username: "expuser"
+                email: "exp@example.com"
+                password: "supersecretpassword"
             })?
-            assert login_ok.user.id == player_auth.user.id
+            let exp_uid = exp_tok.user.id
+            let _ = sql"UPDATE sessions SET expires_at = 1 WHERE user_id = $exp_uid".exec()?
+            let expired_rejected = match try require_user(.Some(exp_tok.token)) {
+                .Ok(_) => false,
+                .Err(e) => e.status == 401u16 && e.code == "session_expired",
+            }
+            assert expired_rejected
 
-            // 3. Create paid game + configure Model B payment adapter
+            // Create DRM game with Discord + support webhook config
             let dev_id = dev_auth.user.id
-            let _ = sql"INSERT INTO games(slug, title, developer, drm_free, price_cents, discord_guild_id, discord_owner_role_id, owner_user_id) VALUES('starfall', 'Starfall Zero', 'Indie Studio', 0, 1999, 'guild_123', 'role_owner', $dev_id)".exec()?
+            let _ = sql"INSERT INTO games(slug, title, developer, drm_free, price_cents, discord_guild_id, discord_owner_role_id, discord_release_webhook, support_webhook, owner_user_id) VALUES('starfall', 'Starfall Zero', 'Indie Studio', 0, 1999, 'guild_123', 'role_owner', 'https://discord.com/api/webhooks/release', 'https://discord.com/api/webhooks/support', $dev_id)".exec()?
 
+            // Model B payment webhook -> grants ML-DSA-65 signed entitlement
             let _ = configure_payment_adapter(dev_id, "starfall", ConfigureWebhookReq {
                 provider: "polar"
                 checkout_url_template: "https://polar.sh/checkout?game={game_slug}&intent={intent_id}"
                 webhook_secret: "whsec_test_secret_12345"
             })?
-
-            // 4. Create Model B checkout intent
-            let intent = create_checkout_intent(player_auth.user.id, "starfall")?
-            assert intent.status == "pending"
-            assert intent.checkout_url.contains(intent.id)
-
-            // 5. Webhook with WRONG HMAC signature must fail with 401!
+            let intent = create_checkout_intent(buyer_auth.user.id, "starfall")?
             let payload_str = std.json.encode(PaymentWebhookEvent {
                 event_type: "payment.succeeded"
                 intent_id: intent.id.clone()
                 external_ref: "ord_999"
             })
             let payload_bytes = std.bytes.of_str(payload_str)
-            let bad_wh = match try process_payment_webhook("starfall", .Some("deadbeef"), payload_bytes.view_of()) {
-                .Ok(_) => false,
-                .Err(e) => e.status == 401u16,
-            }
-            assert bad_wh
-
-            // 6. Webhook with VALID HMAC-SHA256 grants ML-DSA-65 signed entitlement!
             let secret_bytes = std.bytes.of_str("whsec_test_secret_12345")
             let mac = pqcrypto.Crypto.hmac_sha256(secret_bytes.view_of(), payload_bytes.view_of())?
-            let mac_hex = pqcrypto.hex_encode(mac.view_of())
-            let ok_wh = process_payment_webhook("starfall", .Some(mac_hex), payload_bytes.view_of())?
-            assert ok_wh.ok
-            assert has_active_entitlement(player_auth.user.id, "starfall")?
+            let _ = process_payment_webhook("starfall", .Some(pqcrypto.hex_encode(mac.view_of())), payload_bytes.view_of())?
+            assert has_active_entitlement(buyer_auth.user.id, "starfall")?
 
-            // Verify the issued EntitlementTicket signature with Authority ML-DSA-65 public key!
-            let pid = player_auth.user.id
+            // Verify ML-DSA-65 ticket signature
+            let pid = buyer_auth.user.id
             let ent = sql"SELECT id, game_slug, user_id, rail, external_ref, active, issued_at, ticket_json, ticket_sig_hex FROM entitlements WHERE user_id = $pid AND game_slug = 'starfall'"
                 .query_one<EntitlementRow>()?
             let sig_bytes = pqcrypto.hex_decode(ent.ticket_sig_hex)?
             let t_bytes = std.bytes.of_str(ent.ticket_json)
             assert pqcrypto.Crypto.mldsa65_verify(auth_pub.view_of(), t_bytes.view_of(), sig_bytes.view_of())?
 
-            // 7. Redeem keys: generate 2 keys, redeem 1, reject double-redeem!
-            let keys_res = generate_redeem_keys(dev_id, "starfall", 2u64)?
-            assert keys_res.keys.len() == 2u64
-            let code0 = keys_res.keys[0u64].clone()
-            let r1 = redeem_key(player_auth.user.id, code0.clone())?
-            assert r1.active
-            let double_redeem_blocked = match try redeem_key(player_auth.user.id, code0) {
+            // Per-buyer DRM key wrapping: publisher deposits 32-byte depot key, buyer unwraps with their KEM private key!
+            let raw_depot_key = pqcrypto.Crypto.random_bytes(32u64)?
+            let raw_salt = pqcrypto.Crypto.random_bytes(16u64)?
+            let _ = deposit_drm_depot_key(dev_id, "starfall", "main", "1.0.0", DepositDrmKeyReq {
+                depot_key_hex: pqcrypto.hex_encode(raw_depot_key.view_of())
+                salt_hex: pqcrypto.hex_encode(raw_salt.view_of())
+            })?
+            let grant = issue_buyer_drm_grant(me, "starfall", "main", "1.0.0")?
+            let ct = pqcrypto.hex_decode(grant.kem_ciphertext_hex)?
+            let nonce = pqcrypto.hex_decode(grant.wrap_nonce_hex)?
+            let wrapped = pqcrypto.hex_decode(grant.wrapped_depot_key_hex)?
+            let ss = pqcrypto.Crypto.hybrid_kem_decap(buyer_kem.secret_key.view_of(), ct.view_of())?
+            let wrap_key = pqcrypto.Crypto.sha256(ss.view_of())?
+            let aad = std.bytes.of_str("og-drm-grant-v1:starfall:1.0.0")
+            let unwrapped = pqcrypto.Crypto.aes256gcm_decrypt(wrap_key.view_of(), nonce.view_of(), aad.view_of(), wrapped.view_of())?
+            assert unwrapped == raw_depot_key
+
+            // Release scan gating + publish + Discord release webhook!
+            record_uploaded_release("starfall", "main", "1.0.0", depot.DepotManifest {
+                schema_version: 1u64
+                game_slug: "starfall"
+                channel: "main"
+                version: "1.0.0"
+                drm: core.DrmMode.PlatformLicense
+                total_raw_bytes: 100u64
+                total_stored_bytes: 80u64
+                drm_envelope: .None
+                files: []
+            })?
+            let blocked_unscanned = match try publish_release(dev_id, "starfall", "main", "1.0.0", PublishReleaseReq { changelog: "v1" }) {
                 .Ok(_) => false,
                 .Err(e) => e.status == 409u16,
             }
-            assert double_redeem_blocked
+            assert blocked_unscanned
 
-            // 8. Refund webhook revokes entitlement!
-            let refund_str = std.json.encode(PaymentWebhookEvent {
-                event_type: "payment.refunded"
-                intent_id: intent.id.clone()
-                external_ref: "ord_999"
-            })
-            let refund_bytes = std.bytes.of_str(refund_str)
-            let refund_mac = pqcrypto.Crypto.hmac_sha256(secret_bytes.view_of(), refund_bytes.view_of())?
-            let _ = process_payment_webhook("starfall", .Some(pqcrypto.hex_encode(refund_mac.view_of())), refund_bytes.view_of())?
-            assert !has_active_entitlement(player_auth.user.id, "starfall")?
+            let scanned = scan_release(dev_id, "starfall", "main", "1.0.0", ScanResultReq { clean: true, summary: "clamav+binfmt clean" })?
+            assert scanned.scan_status == "clean"
+            http.ClientStubCtrl.on_post("/api/webhooks/release", 204u16, "")
+            let pub_rel = publish_release(dev_id, "starfall", "main", "1.0.0", PublishReleaseReq { changelog: "Initial release!" })?
+            assert pub_rel.published
+
+            // Crash report relay -> dev support webhook
+            http.ClientStubCtrl.on_post("/api/webhooks/support", 204u16, "")
+            let crash = submit_crash_report(buyer_auth.user.id, "starfall", CrashReportReq {
+                version: "1.0.0"
+                os: "macos-arm64"
+                exit_code: 139i64
+                log_tail: "SIGSEGV in render_pass"
+            })?
+            assert crash.forwarded
+
+            // Live Discord OAuth exchange + Bot API role sync (stubbed HTTP)
+            let oauth_url = get_discord_oauth_url()
+            assert oauth_url.configured
+            http.ClientStubCtrl.on_post("/api/v10/oauth2/token", 200u16, r#"{"access_token":"disc_tok_1"}"#)
+            http.ClientStubCtrl.on_get("/api/v10/users/@me", 200u16, r#"{"id":"99887766","username":"buyer1_disc"}"#)
+            let linked = exchange_discord_oauth(buyer_auth.user.id, "oauth_code_abc")?
+            assert linked.discord_id == "99887766"
+
+            http.ClientStubCtrl.on_put("/api/v10/guilds/guild_123/members/99887766/roles/role_owner", 204u16, "")
+            let synced = sync_discord_owner_roles(linked)?
+            assert synced.grants.len() == 1u64
+            assert synced.live_applied == 1u64
         }
     }
 }

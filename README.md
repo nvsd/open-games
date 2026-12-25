@@ -38,9 +38,21 @@ blood build sdk --emit cdylib --emit-header target/opengames.h -o target/libopen
 
 ### Running the Server
 
+The server reads configuration from environment variables and falls back to `.env` (mounted from the 1Password `Open Games` environment locally):
+
 ```sh
-OG_PORT=8080 OG_DB_PATH=./data/open-games.db OG_STORE_DIR=./data/store ./target/og-server
+OG_PORT=8080 OG_DB_BACKEND=sqlite OG_DB_PATH=./data/open-games.db OG_STORE_DIR=./data/store ./target/og-server
 ```
+
+To run against PostgreSQL (`sql.pg`):
+
+```sh
+OG_DB_BACKEND=postgres DATABASE_URL=postgres://user:pass@host:5432/opengames ./target/og-server
+```
+
+Optional 1Password / `.env` integrations:
+- **Cloudflare R2 (`$0` egress presigned URLs):** `R2_ACCOUNT_ID`, `R2_BUCKET`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`
+- **Live Discord OAuth + Bot Role Sync:** `DISCORD_CLIENT_ID`, `DISCORD_CLIENT_SECRET`, `DISCORD_BOT_TOKEN`, `DISCORD_REDIRECT_URI`
 
 ### Quick CLI Demo
 

@@ -1,0 +1,127 @@
+namespace server;
+
+@derive(std.Json)
+pub struct DepositDrmKeyReq {
+    pub depot_key_hex: str
+    pub salt_hex: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct BuyerDrmGrant {
+    pub game_slug: str
+    pub channel: str
+    pub version: str
+    pub kem_alg: str
+    pub kem_ciphertext_hex: str
+    pub wrap_nonce_hex: str
+    pub wrapped_depot_key_hex: str
+    pub salt_hex: str
+}
+
+@derive(sql.Row)
+struct DepotKeyRow {
+    depot_key_hex: str
+    salt_hex: str
+}
+
+/// Publisher deposits the 32-byte depot symmetric key + 16-byte salt for a DRM build
+/// so the server can re-wrap it individually for each entitled buyer's X25519MLKEM768 key.
+pub fn deposit_drm_depot_key(
+    owner_id: i64,
+    game_slug: str,
+    channel: str,
+    version: str,
+    req: DepositDrmKeyReq
+) -> OkMessage needs { sql.Db, pqcrypto.Crypto } fails { ApiErr } {
+    let game_opt = try {
+        sql"SELECT id, slug, title, developer, description, drm_free, price_cents, os_support, discord_invite, publisher_mldsa_pub_hex, owner_user_id FROM games WHERE slug = $game_slug"
+            .query_opt<GameRow>()?
+    } catch {
+        _ => fail api_err(500u16, "db_error", "game lookup failed")
+    }
+    let game = match move game_opt {
+        .Some(g) => g,
+        .None => fail api_err(404u16, "not_found", "game not found"),
+    }
+    if game.owner_user_id != owner_id {
+        fail api_err(403u16, "forbidden", "only game owner can deposit DRM depot key")
+    }
+    let key_bytes = try { pqcrypto.hex_decode(req.depot_key_hex.trim())? } catch {
+        _ => fail api_err(400u16, "invalid_key", "depot_key_hex must be valid hex")
+    }
+    if key_bytes.len() != 32u64 {
+        fail api_err(400u16, "invalid_key", "depot_key_hex must decode to 32 bytes")
+    }
+    let dk = req.depot_key_hex.trim()
+    let salt = req.salt_hex.trim()
+    try {
+        let _ = sql"INSERT INTO depot_keys(game_slug, channel, version, depot_key_hex, salt_hex) VALUES($game_slug, $channel, $version, $dk, $salt) ON CONFLICT(game_slug, channel, version) DO UPDATE SET depot_key_hex = excluded.depot_key_hex, salt_hex = excluded.salt_hex".exec()?
+    } catch {
+        _ => fail api_err(500u16, "db_error", "failed to store depot key")
+    }
+    OkMessage { ok: true, message: "DRM depot key stored" }
+}
+
+/// Issue a per-buyer X25519MLKEM768-wrapped depot key grant for an entitled user.
+/// The buyer decapsulates `kem_ciphertext_hex` with their device KEM private key,
+/// hashes the shared secret with SHA-256, and AES-256-GCM decrypts `wrapped_depot_key_hex`
+/// with AAD `og-drm-grant-v1:<game_slug>:<version>`.
+pub fn issue_buyer_drm_grant(
+    user: UserRow,
+    game_slug: str,
+    channel: str,
+    version: str
+) -> BuyerDrmGrant needs { sql.Db, pqcrypto.Crypto } fails { ApiErr } {
+    if user.device_kem_pub_hex.is_empty() {
+        fail api_err(400u16, "missing_device_key", "register a device X25519MLKEM768 public key via /api/auth/device-key first")
+    }
+    let entitled = has_active_entitlement(user.id, game_slug)?
+    if !entitled {
+        fail api_err(403u16, "entitlement_required", "active entitlement required for DRM key grant")
+    }
+
+    let dk_opt = try {
+        sql"SELECT depot_key_hex, salt_hex FROM depot_keys WHERE game_slug = $game_slug AND channel = $channel AND version = $version"
+            .query_opt<DepotKeyRow>()?
+    } catch {
+        _ => fail api_err(500u16, "db_error", "depot key lookup failed")
+    }
+    let dk = match move dk_opt {
+        .Some(r) => r,
+        .None => fail api_err(404u16, "not_found", "no DRM depot key deposited for ${game_slug}/${channel}/${version}"),
+    }
+
+    let buyer_kem_pub = try { pqcrypto.hex_decode(user.device_kem_pub_hex.trim())? } catch {
+        _ => fail api_err(400u16, "invalid_device_key", "corrupt device_kem_pub_hex")
+    }
+    let raw_depot_key = try { pqcrypto.hex_decode(dk.depot_key_hex.trim())? } catch {
+        _ => fail api_err(500u16, "corrupt_depot_key", "corrupt stored depot key")
+    }
+
+    let enc = try { pqcrypto.Crypto.hybrid_kem_encap(buyer_kem_pub.view_of())? } catch {
+        _ => fail api_err(500u16, "crypto_error", "X25519MLKEM768 encapsulation failed")
+    }
+    let wrap_key = try { pqcrypto.Crypto.sha256(enc.shared_secret.view_of())? } catch {
+        _ => fail api_err(500u16, "crypto_error", "wrap key derivation failed")
+    }
+    let nonce = try { pqcrypto.Crypto.random_bytes(12u64)? } catch {
+        _ => fail api_err(500u16, "crypto_error", "CSPRNG nonce failed")
+    }
+    let aad = std.bytes.of_str("og-drm-grant-v1:${game_slug}:${version}")
+    let wrapped = try {
+        pqcrypto.Crypto.aes256gcm_encrypt(wrap_key.view_of(), nonce.view_of(), aad.view_of(), raw_depot_key.view_of())?
+    } catch {
+        _ => fail api_err(500u16, "crypto_error", "AES-256-GCM depot key wrap failed")
+    }
+
+    BuyerDrmGrant {
+        game_slug: game_slug.clone()
+        channel: channel.clone()
+        version: version.clone()
+        kem_alg: "X25519MLKEM768"
+        kem_ciphertext_hex: pqcrypto.hex_encode(enc.ciphertext.view_of())
+        wrap_nonce_hex: pqcrypto.hex_encode(nonce.view_of())
+        wrapped_depot_key_hex: pqcrypto.hex_encode(wrapped.view_of())
+        salt_hex: dk.salt_hex
+    }
+}

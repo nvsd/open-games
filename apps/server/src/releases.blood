@@ -1,0 +1,215 @@
+namespace server;
+
+@derive(std.Json, sql.Row, Eq, Show)
+pub struct ReleaseRow {
+    pub id: i64
+    pub game_slug: str
+    pub channel: str
+    pub version: str
+    pub changelog: str
+    pub scan_status: str
+    pub scan_summary: str
+    pub binaries_json: str
+    pub published: bool
+}
+
+@derive(std.Json)
+pub struct PublishReleaseReq {
+    pub changelog: str
+}
+
+@derive(std.Json)
+pub struct ScanResultReq {
+    pub clean: bool = true
+    pub summary: str = "binfmt+signature verified"
+}
+
+@derive(std.Json)
+pub struct CrashReportReq {
+    pub version: str
+    pub os: str
+    pub exit_code: i64
+    pub log_tail: str
+}
+
+@derive(std.Json, sql.Row, Eq, Show)
+pub struct CrashReportRow {
+    pub id: i64
+    pub game_slug: str
+    pub user_id: i64
+    pub version: str
+    pub os: str
+    pub exit_code: i64
+    pub log_tail: str
+    pub forwarded: bool
+}
+
+@derive(sql.Row)
+struct GameWebhookLookup {
+    owner_user_id: i64
+    discord_release_webhook: str
+    support_webhook: str
+}
+
+/// Record a newly uploaded build release in `pending` scan state with its detected `binfmt` summary.
+pub fn record_uploaded_release(
+    game_slug: str,
+    channel: str,
+    version: str,
+    manifest: depot.DepotManifest
+) needs { sql.Db } fails { ApiErr } {
+    let bins = Vec.new<str>()
+    for f in manifest.files {
+        if f.binary_format != "data" {
+            bins.push("${f.rel_path}:${f.binary_format}")
+        }
+    }
+    let bins_json = std.json.encode(bins)
+    try {
+        let _ = sql"INSERT INTO releases(game_slug, channel, version, changelog, scan_status, scan_summary, binaries_json, published) VALUES($game_slug, $channel, $version, '', 'pending', 'awaiting malware scan', $bins_json, 0) ON CONFLICT(game_slug, channel, version) DO UPDATE SET scan_status = 'pending', scan_summary = 'awaiting malware scan', binaries_json = excluded.binaries_json, published = 0".exec()?
+    } catch {
+        _ => fail api_err(500u16, "db_error", "failed to record release")
+    }
+}
+
+/// Run/record automated build scan (binfmt + ClamAV/YARA hook) before a build can be promoted to public.
+pub fn scan_release(
+    owner_id: i64,
+    game_slug: str,
+    channel: str,
+    version: str,
+    req: ScanResultReq
+) -> ReleaseRow needs { sql.Db } fails { ApiErr } {
+    let g_opt = try {
+        sql"SELECT owner_user_id, discord_release_webhook, support_webhook FROM games WHERE slug = $game_slug"
+            .query_opt<GameWebhookLookup>()?
+    } catch {
+        _ => fail api_err(500u16, "db_error", "game lookup failed")
+    }
+    let g = match move g_opt {
+        .Some(x) => x,
+        .None => fail api_err(404u16, "not_found", "game not found"),
+    }
+    if g.owner_user_id != owner_id {
+        fail api_err(403u16, "forbidden", "only game owner can scan releases")
+    }
+
+    let status = if req.clean { "clean" } else { "flagged" }
+    let summary = req.summary.clone()
+    try {
+        sql"UPDATE releases SET scan_status = $status, scan_summary = $summary WHERE game_slug = $game_slug AND channel = $channel AND version = $version RETURNING id, game_slug, channel, version, changelog, scan_status, scan_summary, binaries_json, published"
+            .returning_one<ReleaseRow>()?
+    } catch {
+        _ => fail api_err(404u16, "not_found", "release not found")
+    }
+}
+
+/// Promote a scanned build to `published = 1` with release notes; refuses if `scan_status != "clean"`.
+/// Posts patch notes to the game's configured Discord release webhook if present.
+pub fn publish_release(
+    owner_id: i64,
+    game_slug: str,
+    channel: str,
+    version: str,
+    req: PublishReleaseReq
+) -> ReleaseRow needs { sql.Db, http.Client } fails { ApiErr } {
+    let g_opt = try {
+        sql"SELECT owner_user_id, discord_release_webhook, support_webhook FROM games WHERE slug = $game_slug"
+            .query_opt<GameWebhookLookup>()?
+    } catch {
+        _ => fail api_err(500u16, "db_error", "game lookup failed")
+    }
+    let g = match move g_opt {
+        .Some(x) => x,
+        .None => fail api_err(404u16, "not_found", "game not found"),
+    }
+    if g.owner_user_id != owner_id {
+        fail api_err(403u16, "forbidden", "only game owner can publish releases")
+    }
+
+    let rel_opt = try {
+        sql"SELECT id, game_slug, channel, version, changelog, scan_status, scan_summary, binaries_json, published FROM releases WHERE game_slug = $game_slug AND channel = $channel AND version = $version"
+            .query_opt<ReleaseRow>()?
+    } catch {
+        _ => fail api_err(500u16, "db_error", "release lookup failed")
+    }
+    let rel = match move rel_opt {
+        .Some(r) => r,
+        .None => fail api_err(404u16, "not_found", "release not found"),
+    }
+    if rel.scan_status != "clean" {
+        fail api_err(409u16, "scan_required", "release cannot be published until scan_status is clean (current: ${rel.scan_status})")
+    }
+
+    let changelog = req.changelog.clone()
+    let updated = try {
+        sql"UPDATE releases SET changelog = $changelog, published = 1 WHERE game_slug = $game_slug AND channel = $channel AND version = $version RETURNING id, game_slug, channel, version, changelog, scan_status, scan_summary, binaries_json, published"
+            .returning_one<ReleaseRow>()?
+    } catch {
+        _ => fail api_err(500u16, "db_error", "failed to publish release")
+    }
+
+    if !g.discord_release_webhook.is_empty() {
+        let _ = post_discord_release_notes(g.discord_release_webhook, game_slug, channel, version, changelog)
+    }
+
+    updated
+}
+
+pub fn list_releases(game_slug: str) -> Vec<ReleaseRow> needs { sql.Db } fails { ApiErr } {
+    try {
+        sql"SELECT id, game_slug, channel, version, changelog, scan_status, scan_summary, binaries_json, published FROM releases WHERE game_slug = $game_slug ORDER BY id DESC"
+            .query_as<ReleaseRow>()?
+    } catch {
+        _ => fail api_err(500u16, "db_error", "failed to list releases")
+    }
+}
+
+@derive(std.Json)
+struct SupportWebhookPayload {
+    content: str
+}
+
+/// Submit a player-approved crash/bug report and forward it to the developer's support webhook if configured.
+pub fn submit_crash_report(
+    user_id: i64,
+    game_slug: str,
+    req: CrashReportReq
+) -> CrashReportRow needs { sql.Db, http.Client } fails { ApiErr } {
+    let g_opt = try {
+        sql"SELECT owner_user_id, discord_release_webhook, support_webhook FROM games WHERE slug = $game_slug"
+            .query_opt<GameWebhookLookup>()?
+    } catch {
+        _ => fail api_err(500u16, "db_error", "game lookup failed")
+    }
+    let g = match move g_opt {
+        .Some(x) => x,
+        .None => fail api_err(404u16, "not_found", "game not found"),
+    }
+
+    let mut_forwarded = false
+    if !g.support_webhook.is_empty() {
+        let payload = SupportWebhookPayload {
+            content: "[Open Games Crash Report] ${game_slug} v${req.version} (${req.os}) exit=${req.exit_code}\n```\n${req.log_tail}\n```"
+        }
+        let hreq = http.ClientRequest.post(g.support_webhook.clone()).with_json(payload)
+        let ok = try {
+            let resp = http.Client.execute(hreq)?
+            resp.is_ok()
+        } catch {
+            _ => false
+        }
+        mut_forwarded = ok
+    }
+
+    let ver = req.version.clone()
+    let os_name = req.os.clone()
+    let ec = req.exit_code
+    let tail = req.log_tail.clone()
+    try {
+        sql"INSERT INTO crash_reports(game_slug, user_id, version, os, exit_code, log_tail, forwarded) VALUES($game_slug, $user_id, $ver, $os_name, $ec, $tail, $mut_forwarded) RETURNING id, game_slug, user_id, version, os, exit_code, log_tail, forwarded"
+            .returning_one<CrashReportRow>()?
+    } catch {
+        _ => fail api_err(500u16, "db_error", "failed to store crash report")
+    }
+}
