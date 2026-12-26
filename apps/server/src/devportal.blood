@@ -1,0 +1,260 @@
+namespace server;
+
+// Developer portal endpoints beyond the first API table: my games with their
+// owner-only settings, listing edits, redeem key batches, and Discord link status.
+
+/// A listing as its owner sees it, including settings the public catalogue hides.
+@derive(std.Json, sql.Row, Eq, Show)
+pub struct DevGameRow {
+    pub id: i64
+    pub slug: str
+    pub title: str
+    pub developer: str
+    pub description: str
+    pub drm_free: bool
+    pub price_cents: i64
+    pub os_support: str
+    pub discord_invite: str
+    pub discord_guild_id: str
+    pub discord_owner_role_id: str
+    pub discord_release_webhook: str
+    pub support_webhook: str
+    pub publisher_mldsa_pub_hex: str
+    pub owner_user_id: i64
+}
+
+/// `GET /api/dev/games` entry. The webhook signing secret is never returned.
+@derive(std.Json, Eq, Show)
+pub struct DevGameRes {
+    pub game: DevGameRow
+    pub checkout_url_template: str
+    pub webhook_secret_set: bool
+}
+
+@derive(std.Json)
+pub struct UpdateGameReq {
+    pub title: str
+    pub developer: str
+    pub description: str = ""
+    pub drm_free: bool = true
+    pub price_cents: i64 = 0i64
+    pub os_support: str = "windows,macos,linux"
+    pub discord_invite: str = ""
+    pub support_webhook: str = ""
+}
+
+@derive(sql.Row)
+struct AdapterTemplateRow {
+    checkout_url_template: str
+}
+
+@derive(std.Json, sql.Row, Eq, Show)
+pub struct KeyBatchRow {
+    pub id: i64
+    pub game_slug: str
+    pub key_count: i64
+    pub redeemed: i64
+    pub created_at: i64
+    pub revoked: bool
+}
+
+@derive(sql.Row)
+struct BatchIdRow {
+    id: i64
+}
+
+@derive(sql.Row)
+struct BatchCodeRow {
+    code: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct KeyBatchCreated {
+    pub game_slug: str
+    pub batch_id: i64
+    pub keys: Vec<str>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct KeyBatchExport {
+    pub batch_id: i64
+    pub keys: Vec<str>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DiscordStatusRes {
+    pub linked: bool
+    pub discord_id: str
+}
+
+fn owned_game(owner_id: i64, game_slug: str) -> DevGameRow needs { sql.Db } fails { ApiErr } {
+    let found = try {
+        sql"SELECT id, slug, title, developer, description, drm_free, price_cents, os_support, discord_invite, discord_guild_id, discord_owner_role_id, discord_release_webhook, support_webhook, publisher_mldsa_pub_hex, owner_user_id FROM games WHERE slug = $game_slug"
+            .query_opt<DevGameRow>()?
+    } catch {
+        _ => fail api_err(500u16, "db_error", "game lookup failed")
+    }
+    let game = match move found {
+        .Some(g) => g,
+        .None => fail api_err(404u16, "not_found", "game not found"),
+    }
+    if game.owner_user_id != owner_id {
+        fail api_err(403u16, "forbidden", "only the game owner can do this")
+    }
+    game
+}
+
+pub fn list_dev_games(owner_id: i64) -> Vec<DevGameRes> needs { sql.Db } fails { ApiErr } {
+    let rows = try {
+        sql"SELECT id, slug, title, developer, description, drm_free, price_cents, os_support, discord_invite, discord_guild_id, discord_owner_role_id, discord_release_webhook, support_webhook, publisher_mldsa_pub_hex, owner_user_id FROM games WHERE owner_user_id = $owner_id ORDER BY id DESC"
+            .query_as<DevGameRow>()?
+    } catch {
+        _ => fail api_err(500u16, "db_error", "failed to list games")
+    }
+    let out = Vec.new<DevGameRes>()
+    for g in move rows {
+        let slug = g.slug.clone()
+        let adapter = try {
+            sql"SELECT checkout_url_template FROM payment_adapters WHERE game_slug = $slug".query_opt<AdapterTemplateRow>()?
+        } catch {
+            _ => fail api_err(500u16, "db_error", "adapter lookup failed")
+        }
+        match move adapter {
+            .Some(a) => out.push(DevGameRes { game: move g, checkout_url_template: a.checkout_url_template.clone(), webhook_secret_set: true }),
+            .None => out.push(DevGameRes { game: move g, checkout_url_template: "", webhook_secret_set: false }),
+        }
+    }
+    out
+}
+
+/// Replaces the editable fields of a listing. The slug and publisher key do not change here.
+pub fn update_game(owner_id: i64, game_slug: str, req: UpdateGameReq) -> DevGameRow needs { sql.Db } fails { ApiErr } {
+    let _ = owned_game(owner_id, game_slug)?
+    if req.title.is_empty() || req.developer.is_empty() {
+        fail api_err(400u16, "invalid_input", "title and developer are required")
+    }
+    if req.price_cents < 0i64 {
+        fail api_err(400u16, "invalid_input", "price_cents cannot be negative")
+    }
+    if !req.support_webhook.is_empty() && !req.support_webhook.starts_with("https://") {
+        fail api_err(400u16, "invalid_input", "support_webhook must be an https:// URL")
+    }
+    let title = req.title.clone()
+    let dev = req.developer.clone()
+    let desc = req.description.clone()
+    let drm_free = req.drm_free
+    let price = req.price_cents
+    let os_sup = req.os_support.clone()
+    let disc = req.discord_invite.clone()
+    let support = req.support_webhook.clone()
+    try {
+        sql"UPDATE games SET title = $title, developer = $dev, description = $desc, drm_free = $drm_free, price_cents = $price, os_support = $os_sup, discord_invite = $disc, support_webhook = $support WHERE slug = $game_slug AND owner_user_id = $owner_id RETURNING id, slug, title, developer, description, drm_free, price_cents, os_support, discord_invite, discord_guild_id, discord_owner_role_id, discord_release_webhook, support_webhook, publisher_mldsa_pub_hex, owner_user_id"
+            .returning_one<DevGameRow>()?
+    } catch {
+        _ => fail api_err(500u16, "db_error", "failed to update game")
+    }
+}
+
+/// Generates keys as one batch. The keys are kept so the batch can be exported until
+/// each key is redeemed; `redeem_keys` still holds only their hashes.
+pub fn create_key_batch(owner_id: i64, game_slug: str, count: u64) -> KeyBatchCreated needs { sql.Db, std.sys.Clock, pqcrypto.Crypto } fails { ApiErr } {
+    let made = generate_redeem_keys(owner_id, game_slug, count)?
+    let now = now_unix_secs()
+    let n = made.keys.len().to_i64()
+    let not_revoked = false
+    let batch = try {
+        sql"INSERT INTO redeem_key_batches(game_slug, created_by_user_id, key_count, created_at, revoked) VALUES($game_slug, $owner_id, $n, $now, $not_revoked) RETURNING id"
+            .returning_one<BatchIdRow>()?
+    } catch {
+        _ => fail api_err(500u16, "db_error", "failed to store key batch")
+    }
+    let batch_id = batch.id
+    for code in made.keys {
+        let code_bytes = std.bytes.of_str(code)
+        let code_hash = try {
+            pqcrypto.sha256_hex(code_bytes.view_of())?
+        } catch {
+            _ => fail api_err(500u16, "crypto_error", "key hash failed")
+        }
+        let plain = code.clone()
+        try {
+            let _ = sql"INSERT INTO redeem_key_batch_items(code_hash, batch_id, code) VALUES($code_hash, $batch_id, $plain)".exec()?
+        } catch {
+            _ => fail api_err(500u16, "db_error", "failed to store key batch item")
+        }
+    }
+    KeyBatchCreated { game_slug: game_slug.clone(), batch_id, keys: made.keys.clone() }
+}
+
+pub fn list_key_batches(owner_id: i64, game_slug: str) -> Vec<KeyBatchRow> needs { sql.Db } fails { ApiErr } {
+    let _ = owned_game(owner_id, game_slug)?
+    try {
+        sql"SELECT b.id AS id, b.game_slug AS game_slug, b.key_count AS key_count, (SELECT count(*) FROM redeem_key_batch_items i JOIN redeem_keys k ON k.code_hash = i.code_hash WHERE i.batch_id = b.id AND k.redeemed_by_user_id != 0) AS redeemed, b.created_at AS created_at, b.revoked AS revoked FROM redeem_key_batches b WHERE b.game_slug = $game_slug ORDER BY b.id DESC"
+            .query_as<KeyBatchRow>()?
+    } catch {
+        _ => fail api_err(500u16, "db_error", "failed to list key batches")
+    }
+}
+
+fn owned_batch(owner_id: i64, game_slug: str, batch_id: i64) needs { sql.Db } fails { ApiErr } {
+    let _ = owned_game(owner_id, game_slug)?
+    let found = try {
+        sql"SELECT id FROM redeem_key_batches WHERE id = $batch_id AND game_slug = $game_slug".query_opt<BatchIdRow>()?
+    } catch {
+        _ => fail api_err(500u16, "db_error", "batch lookup failed")
+    }
+    if found is .None {
+        fail api_err(404u16, "not_found", "key batch not found")
+    }
+}
+
+/// The keys of a batch that have not been redeemed yet.
+pub fn export_key_batch(owner_id: i64, game_slug: str, batch_id: i64) -> KeyBatchExport needs { sql.Db } fails { ApiErr } {
+    owned_batch(owner_id, game_slug, batch_id)?
+    let rows = try {
+        sql"SELECT code FROM redeem_key_batch_items WHERE batch_id = $batch_id AND code != '' ORDER BY code".query_as<BatchCodeRow>()?
+    } catch {
+        _ => fail api_err(500u16, "db_error", "failed to export key batch")
+    }
+    let keys = Vec.new<str>()
+    for r in rows {
+        keys.push(r.code.clone())
+    }
+    KeyBatchExport { batch_id, keys: move keys }
+}
+
+/// Revokes every key of the batch that has not been redeemed. Redeemed keys keep working.
+pub fn revoke_key_batch(owner_id: i64, game_slug: str, batch_id: i64) -> OkMessage needs { sql.Db } fails { ApiErr } {
+    owned_batch(owner_id, game_slug, batch_id)?
+    let yes = true
+    try {
+        let _ = sql"UPDATE redeem_keys SET revoked = $yes WHERE redeemed_by_user_id = 0 AND code_hash IN (SELECT code_hash FROM redeem_key_batch_items WHERE batch_id = $batch_id)".exec()?
+        let _ = sql"UPDATE redeem_key_batch_items SET code = '' WHERE batch_id = $batch_id".exec()?
+        let _ = sql"UPDATE redeem_key_batches SET revoked = $yes WHERE id = $batch_id".exec()?
+    } catch {
+        _ => fail api_err(500u16, "db_error", "failed to revoke key batch")
+    }
+    OkMessage { ok: true, message: "batch revoked" }
+}
+
+/// Forgets the plain text of a key once it is redeemed, so exports list unused keys only.
+pub fn forget_redeemed_key(code_hash: str) needs { sql.Db } {
+    try {
+        let _ = sql"UPDATE redeem_key_batch_items SET code = '' WHERE code_hash = $code_hash".exec()?
+    } catch {
+        _ => {}
+    }
+}
+
+pub fn discord_status(user: UserRow) -> DiscordStatusRes {
+    DiscordStatusRes { linked: !user.discord_id.is_empty(), discord_id: user.discord_id.clone() }
+}
+
+pub fn discord_disconnect(user_id: i64) -> OkMessage needs { sql.Db } fails { ApiErr } {
+    try {
+        let _ = sql"UPDATE users SET discord_id = '' WHERE id = $user_id".exec()?
+    } catch {
+        _ => fail api_err(500u16, "db_error", "failed to unlink discord")
+    }
+    OkMessage { ok: true, message: "discord unlinked" }
+}

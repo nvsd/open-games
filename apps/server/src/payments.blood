@@ -80,9 +80,19 @@ pub fn generate_redeem_keys(owner_id: i64, game_slug: str, count: u64) -> Genera
     GeneratedKeysRes { game_slug: game_slug.clone(), keys: move codes }
 }
 
+/// Keys are issued as `OG-` plus lowercase hex groups. People type and paste them in any
+/// case, so a code is put in that form before it is hashed and looked up.
+pub fn canonical_redeem_code(code: str) -> str {
+    let low = std.text.ascii_lower_str(code.trim())
+    if low.starts_with("og-") {
+        return "OG-${low[3u64..low.len()]}"
+    }
+    low
+}
+
 pub fn redeem_key(user_id: i64, code: str) -> EntitlementRow needs { sql.Db, std.sys.Clock, pqcrypto.Crypto, Authority } fails { ApiErr } {
-    let trimmed = code.trim()
-    let code_bytes = std.bytes.of_str(trimmed)
+    let canon = canonical_redeem_code(code)
+    let code_bytes = std.bytes.of_str(canon)
     let code_hash = try {
         pqcrypto.sha256_hex(code_bytes.view_of())?
     } catch {
@@ -112,6 +122,7 @@ pub fn redeem_key(user_id: i64, code: str) -> EntitlementRow needs { sql.Db, std
         fail api_err(409u16, "key_used", "redeem key already redeemed")
     }
 
+    forget_redeemed_key(code_hash)
     mint_signed_entitlement(key.game_slug, user_id, core.PaymentRail.RedeemKey, "redeem_key", code_hash)?
 }
 

@@ -5,10 +5,7 @@
 /// call fails with 501 and a message the page shows, rather than pretending it worked.
 namespace og.web
 
-const SV_NO_EDIT: str = "This server cannot edit a listing yet. Only new listings can be saved."
-const SV_NO_BATCHES: str = "This server does not keep redeem key batches yet."
 const SV_NO_DELIVERIES: str = "This server does not keep a webhook delivery log yet."
-const SV_NO_DISCONNECT: str = "This server cannot unlink Discord yet."
 const SV_NO_DISCORD: str = "Discord sign-in is not set up on this server."
 
 @derive(std.Json)
@@ -140,6 +137,71 @@ struct SvDiscordConfigReq {
     discord_release_webhook: str
 }
 
+/// `GET /api/dev/games`: a listing as its owner sees it.
+@derive(std.Json)
+struct SvDevGameRow {
+    slug: str = ""
+    title: str = ""
+    developer: str = ""
+    description: str = ""
+    drm_free: bool = true
+    price_cents: u64 = 0
+    os_support: str = ""
+    discord_invite: str = ""
+    discord_guild_id: str = ""
+    discord_owner_role_id: str = ""
+    discord_release_webhook: str = ""
+    support_webhook: str = ""
+    publisher_mldsa_pub_hex: str = ""
+    owner_user_id: u64 = 0
+}
+
+@derive(std.Json)
+struct SvDevGame {
+    game: SvDevGameRow
+    checkout_url_template: str = ""
+    webhook_secret_set: bool = false
+}
+
+@derive(std.Json)
+struct SvUpdateGameReq {
+    title: str
+    developer: str
+    description: str
+    drm_free: bool
+    price_cents: u64
+    os_support: str
+    discord_invite: str
+    support_webhook: str
+}
+
+@derive(std.Json)
+struct SvKeyBatch {
+    id: u64 = 0
+    game_slug: str = ""
+    key_count: u64 = 0
+    redeemed: u64 = 0
+    created_at: u64 = 0
+    revoked: bool = false
+}
+
+@derive(std.Json)
+struct SvKeyBatchCreated {
+    batch_id: u64 = 0
+    keys: Vec<str> = []
+}
+
+@derive(std.Json)
+struct SvCountReq {
+    count: u64
+}
+
+@derive(std.Json)
+struct SvDiscordStatus {
+    linked: bool = false
+    discord_id: str = ""
+}
+
 @derive(std.Json)
 struct SvPublishReq {
     changelog: str
@@ -169,6 +231,42 @@ priv fn sv_game(g: SvGame, latest_version: str) -> Game {
         owner_id: g.owner_user_id,
         publisher_key: g.publisher_mldsa_pub_hex.clone(),
     }
+}
+
+priv fn sv_dev_game(d: SvDevGame) -> Game {
+    let g: SvDevGameRow = d.game
+    Game {
+        slug: g.slug.clone(),
+        title: g.title.clone(),
+        developer: g.developer.clone(),
+        description: g.description.clone(),
+        os: sv_os_list(g.os_support),
+        drm_mode: if g.drm_free { "DrmFree" } else { "PlatformLicense" },
+        price_cents: g.price_cents,
+        discord_invite: g.discord_invite.clone(),
+        owner_id: g.owner_user_id,
+        publisher_key: g.publisher_mldsa_pub_hex.clone(),
+        support_webhook: g.support_webhook.clone(),
+        checkout_url_template: d.checkout_url_template.clone(),
+        webhook_secret_set: d.webhook_secret_set,
+        discord_server_id: g.discord_guild_id.clone(),
+        discord_owner_role_id: g.discord_owner_role_id.clone(),
+        discord_release_webhook: g.discord_release_webhook.clone(),
+    }
+}
+
+priv fn sv_os_csv(os: Vec<str>) -> str {
+    let out: str = ""
+    for one in os {
+        if out.len() > 0 { out.push(",") }
+        out.push(one)
+    }
+    out
+}
+
+priv fn sv_batch(b: SvKeyBatch) -> KeyBatch {
+    // The server keeps the creation time as Unix seconds; the page shows it as given.
+    KeyBatch { id: b.id, slug: b.game_slug.clone(), count: b.key_count, redeemed: b.redeemed, created: "", revoked: b.revoked }
 }
 
 /// The server filters by `q` and `drm_free` only, so operating system and price are
@@ -305,9 +403,9 @@ pub layer Backend.Server(move base: str): Backend needs { http.Client } {
         sv_intent(get<SvIntent>(base, "/api/checkout/intent/${enc(id)}", authed(token)?)?)
     }
     fn discord(token: str) -> DiscordLink fails { ApiError } {
-        // No status endpoint: the linked Discord id is on the account. Last sync is not kept.
-        let u: SvUser = get<SvUser>(base, "/api/auth/me", authed(token)?)?
-        DiscordLink { linked: u.discord_id.len() > 0, username: u.discord_id.clone(), synced: "" }
+        // The server reports the linked Discord id; it does not keep the last sync time.
+        let st: SvDiscordStatus = get<SvDiscordStatus>(base, "/api/discord/status", authed(token)?)?
+        DiscordLink { linked: st.linked, username: st.discord_id.clone(), synced: "" }
     }
     fn discord_connect_url(token: str) -> str fails { ApiError } {
         let _ = authed(token)?
@@ -316,46 +414,50 @@ pub layer Backend.Server(move base: str): Backend needs { http.Client } {
         res.url
     }
     fn discord_disconnect(token: str) fails { ApiError } {
-        let _ = authed(token)?
-        fail api_err(501, SV_NO_DISCONNECT)
+        let _ = send(base, true, "/api/discord/disconnect", authed(token)?, "")?
     }
     fn discord_sync(token: str) -> str fails { ApiError } {
         let res: SvSync = post<SvSync>(base, "/api/discord/sync-roles", authed(token)?, "")?
         "Owner roles applied: ${res.live_applied}."
     }
     fn dev_games(token: str) -> Vec<Game> fails { ApiError } {
-        // No "my games" endpoint: take the catalogue and keep the ones this account owns.
-        let me: SvUser = get<SvUser>(base, "/api/auth/me", authed(token)?)?
         let out: Vec<Game> = []
-        for row in get<Vec<SvGame>>(base, "/api/games", "")? {
-            if row.owner_user_id == me.id { out.push(sv_game(row, "")) }
+        for d in get<Vec<SvDevGame>>(base, "/api/dev/games", authed(token)?)? {
+            out.push(sv_dev_game(d))
         }
         out
     }
     fn dev_save_game(token: str, game: Game, create: bool) fails { ApiError } {
         let tok: str = authed(token)?
-        if !create { fail api_err(501, SV_NO_EDIT) }
-        let os_support: str = ""
-        for one in game.os {
-            if os_support.len() > 0 { os_support.push(",") }
-            os_support.push(one)
+        let slug: str = enc(game.slug)
+        if create {
+            let body: str = std.json.encode(SvCreateGameReq {
+                slug: game.slug.clone(),
+                title: game.title.clone(),
+                developer: game.developer.clone(),
+                description: game.description.clone(),
+                drm_free: game.drm_mode != "PlatformLicense",
+                price_cents: game.price_cents,
+                os_support: sv_os_csv(game.os),
+                discord_invite: game.discord_invite.clone(),
+                publisher_mldsa_pub_hex: game.publisher_key.clone(),
+            })
+            let _ = send(base, true, "/api/games", tok, body)?
         }
-        let body: str = std.json.encode(SvCreateGameReq {
-            slug: game.slug.clone(),
+        // Tags, media, sizes and pay-what-you-want are not kept by the server yet.
+        let edit: str = std.json.encode(SvUpdateGameReq {
             title: game.title.clone(),
             developer: game.developer.clone(),
             description: game.description.clone(),
             drm_free: game.drm_mode != "PlatformLicense",
             price_cents: game.price_cents,
-            os_support,
+            os_support: sv_os_csv(game.os),
             discord_invite: game.discord_invite.clone(),
-            publisher_mldsa_pub_hex: game.publisher_key.clone(),
+            support_webhook: game.support_webhook.clone(),
         })
-        let _ = send(base, true, "/api/games", tok, body)?
-        if game.discord_server_id.len() > 0 && game.discord_owner_role_id.len() > 0 {
-            let cfg: str = std.json.encode(SvDiscordConfigReq { discord_guild_id: game.discord_server_id.clone(), discord_owner_role_id: game.discord_owner_role_id.clone(), discord_release_webhook: game.discord_release_webhook.clone() })
-            let _ = send(base, true, "/api/dev/games/${enc(game.slug)}/discord", tok, cfg)?
-        }
+        let _ = send(base, true, "/api/dev/games/${slug}", tok, edit)?
+        let cfg: str = std.json.encode(SvDiscordConfigReq { discord_guild_id: game.discord_server_id.clone(), discord_owner_role_id: game.discord_owner_role_id.clone(), discord_release_webhook: game.discord_release_webhook.clone() })
+        let _ = send(base, true, "/api/dev/games/${slug}/discord", tok, cfg)?
     }
     fn dev_set_key(token: str, slug: str, public_key: str) fails { ApiError } {
         let body: str = std.json.encode(SvPublisherKeyReq { publisher_mldsa_pub_hex: public_key.clone() })
@@ -380,22 +482,21 @@ pub layer Backend.Server(move base: str): Backend needs { http.Client } {
         let _ = send(base, true, "/api/dev/games/${enc(slug)}/releases/${enc(channel)}/${enc(version)}/publish", authed(token)?, body)?
     }
     fn dev_key_batches(token: str, slug: str) -> Vec<KeyBatch> fails { ApiError } {
-        let _ = authed(token)?
-        []
+        let out: Vec<KeyBatch> = []
+        for b in get<Vec<SvKeyBatch>>(base, "/api/dev/games/${enc(slug)}/keys", authed(token)?)? {
+            out.push(sv_batch(b))
+        }
+        out
     }
     fn dev_create_keys(token: str, slug: str, count: u64) -> KeyBatch fails { ApiError } {
-        // The server would hand the keys back once with no batch to export later, so
-        // generating here would lose them. Refuse until the server keeps batches.
-        let _ = authed(token)?
-        fail api_err(501, SV_NO_BATCHES)
+        let made: SvKeyBatchCreated = post<SvKeyBatchCreated>(base, "/api/dev/games/${enc(slug)}/keys", authed(token)?, std.json.encode(SvCountReq { count }))?
+        KeyBatch { id: made.batch_id, slug: slug.clone(), count: made.keys.len(), redeemed: 0, created: "", revoked: false }
     }
     fn dev_export_keys(token: str, slug: str, batch: u64) -> Vec<str> fails { ApiError } {
-        let _ = authed(token)?
-        fail api_err(501, SV_NO_BATCHES)
+        get<SvKeyBatchCreated>(base, "/api/dev/games/${enc(slug)}/keys/${batch}", authed(token)?)?.keys
     }
     fn dev_revoke_batch(token: str, slug: str, batch: u64) fails { ApiError } {
-        let _ = authed(token)?
-        fail api_err(501, SV_NO_BATCHES)
+        let _ = send(base, true, "/api/dev/games/${enc(slug)}/keys/${batch}/revoke", authed(token)?, "")?
     }
     fn dev_deliveries(token: str, slug: str) -> Vec<WebhookDelivery> fails { ApiError } {
         let _ = authed(token)?
@@ -433,10 +534,16 @@ test "server backend: game page data, errors and unsupported calls" {
         http.ClientStubCtrl.on_get("/api/games/nope", 404, r#"{"code":"not_found","message":"game not found"}"#)
         let missing: str = try { Backend.game("nope")?.title } catch { ApiError { message, .. } => message }
         assert missing == "game not found"
-        let edit: u16 = try { Backend.dev_save_game("tok-1", Game { slug: "kiln" }, false)?; 200u16 } catch { ApiError { status, .. } => status }
-        assert edit == 501
-        let keys: u16 = try { let _ = Backend.dev_create_keys("tok-1", "kiln", 5)?; 200u16 } catch { ApiError { status, .. } => status }
-        assert keys == 501
+        let log: u16 = try { let _ = Backend.dev_deliveries("tok-1", "kiln")?; 200u16 } catch { ApiError { status, .. } => status }
+        assert log == 501
+        http.ClientStubCtrl.on_get("/api/dev/games", 200, r#"[{"game":{"id":1,"slug":"kiln","title":"Kiln","developer":"D","description":"d","drm_free":true,"price_cents":0,"os_support":"windows","discord_invite":"","discord_guild_id":"g1","discord_owner_role_id":"r1","discord_release_webhook":"","support_webhook":"https://h.example","publisher_mldsa_pub_hex":"","owner_user_id":1},"checkout_url_template":"https://pay.example/{intent_id}","webhook_secret_set":true}]"#)
+        let mine: Vec<Game> = Backend.dev_games("tok-1")?
+        assert mine.len() == 1 && mine[0].discord_server_id == "g1" && mine[0].webhook_secret_set && mine[0].support_webhook == "https://h.example"
+        http.ClientStubCtrl.on_get("/api/dev/games/kiln/keys", 200, r#"[{"id":4,"game_slug":"kiln","key_count":10,"redeemed":3,"created_at":1798245740,"revoked":false}]"#)
+        let batches: Vec<KeyBatch> = Backend.dev_key_batches("tok-1", "kiln")?
+        assert batches.len() == 1 && batches[0].id == 4 && batches[0].count == 10 && batches[0].redeemed == 3
+        http.ClientStubCtrl.on_get("/api/dev/games/kiln/keys/4", 200, r#"{"batch_id":4,"keys":["OG-aaaa-bbbb-cccc-dddd"]}"#)
+        assert Backend.dev_export_keys("tok-1", "kiln", 4)?.len() == 1
     }
 }
 
@@ -445,7 +552,8 @@ test "server backend: account, library and checkout shapes" {
         http.ClientStubCtrl.on_get("/api/auth/me", 200, r#"{"id":4,"username":"pat","email":"p@example.com","discord_id":"","device_kem_pub_hex":""}"#)
         let me: User = Backend.me("tok-1")?
         assert me.display_name == "pat" && me.id == 4
-        assert !Backend.discord("tok-1")?.linked
+        http.ClientStubCtrl.on_get("/api/discord/status", 200, r#"{"linked":true,"discord_id":"d123"}"#)
+        assert Backend.discord("tok-1")?.username == "d123"
         http.ClientStubCtrl.on_get("/api/me/entitlements", 200, r#"[{"id":1,"game_slug":"kiln","user_id":4,"rail":"free","external_ref":"","active":true,"issued_at":1,"ticket_json":"{}","ticket_sig_hex":"aa"}]"#)
         http.ClientStubCtrl.on_get("/api/games/kiln", 200, r#"{"id":1,"slug":"kiln","title":"Kiln","developer":"D","description":"d","drm_free":true,"price_cents":0,"os_support":"windows","discord_invite":"","publisher_mldsa_pub_hex":"","owner_user_id":1}"#)
         http.ClientStubCtrl.on_get("/api/games/kiln/releases", 200, "[]")

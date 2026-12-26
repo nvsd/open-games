@@ -336,6 +336,13 @@ pub layer OpenGamesApp: http.App needs { sql.Db, std.sys.Clock, pqcrypto.Crypto,
         b.add(.Get, "/api/depot/{slug}/{channel}/{version}/drm-grant", 47u32)?
         // Dev Portal & Releases
         b.add(.Post, "/api/dev/games/{slug}/keys", 50u32)?
+        b.add(.Get, "/api/dev/games", 70u32)?
+        b.add(.Post, "/api/dev/games/{slug}", 71u32)?
+        b.add(.Get, "/api/dev/games/{slug}/keys", 72u32)?
+        b.add(.Get, "/api/dev/games/{slug}/keys/{batch}", 73u32)?
+        b.add(.Post, "/api/dev/games/{slug}/keys/{batch}/revoke", 74u32)?
+        b.add(.Get, "/api/discord/status", 75u32)?
+        b.add(.Post, "/api/discord/disconnect", 76u32)?
         b.add(.Post, "/api/dev/games/{slug}/publisher-key", 51u32)?
         b.add(.Post, "/api/dev/games/{slug}/webhooks", 52u32)?
         b.add(.Post, "/api/dev/games/{slug}/discord", 53u32)?
@@ -520,7 +527,7 @@ pub layer OpenGamesApp: http.App needs { sql.Db, std.sys.Clock, pqcrypto.Crypto,
                 let user = try { require_user(req.bearer())? } catch { e => return with_cors(err_resp(e)) }
                 let slug = req.param(0u64) ?? ""
                 let body = try { parse_json_body<GenerateKeysReq>(req)? } catch { e => return with_cors(err_resp(e)) }
-                match try generate_redeem_keys(user.id, slug, body.count) {
+                match try create_key_batch(user.id, slug, body.count) {
                     .Ok(res) => http.Response.json(201u16, res),
                     .Err(e) => err_resp(e),
                 }
@@ -589,6 +596,61 @@ pub layer OpenGamesApp: http.App needs { sql.Db, std.sys.Clock, pqcrypto.Crypto,
                 let body = try { parse_json_body<PublishReleaseReq>(req)? } catch { e => return with_cors(err_resp(e)) }
                 match try publish_release(user.id, slug, channel, version, body) {
                     .Ok(rel) => http.Response.json(200u16, rel),
+                    .Err(e) => err_resp(e),
+                }
+            }
+            70u32 => {
+                let user = try { require_user(req.bearer())? } catch { e => return with_cors(err_resp(e)) }
+                match try list_dev_games(user.id) {
+                    .Ok(rows) => http.Response.json(200u16, rows),
+                    .Err(e) => err_resp(e),
+                }
+            }
+            71u32 => {
+                let user = try { require_user(req.bearer())? } catch { e => return with_cors(err_resp(e)) }
+                let slug = req.param(0u64) ?? ""
+                let body = try { parse_json_body<UpdateGameReq>(req)? } catch { e => return with_cors(err_resp(e)) }
+                match try update_game(user.id, slug, body) {
+                    .Ok(g) => http.Response.json(200u16, g),
+                    .Err(e) => err_resp(e),
+                }
+            }
+            72u32 => {
+                let user = try { require_user(req.bearer())? } catch { e => return with_cors(err_resp(e)) }
+                let slug = req.param(0u64) ?? ""
+                match try list_key_batches(user.id, slug) {
+                    .Ok(rows) => http.Response.json(200u16, rows),
+                    .Err(e) => err_resp(e),
+                }
+            }
+            73u32 => {
+                let user = try { require_user(req.bearer())? } catch { e => return with_cors(err_resp(e)) }
+                let slug = req.param(0u64) ?? ""
+                let batch = std.num.parse_i64(req.param(1u64) ?? "") ?? 0i64
+                match try export_key_batch(user.id, slug, batch) {
+                    .Ok(res) => http.Response.json(200u16, res),
+                    .Err(e) => err_resp(e),
+                }
+            }
+            74u32 => {
+                let user = try { require_user(req.bearer())? } catch { e => return with_cors(err_resp(e)) }
+                let slug = req.param(0u64) ?? ""
+                let batch = std.num.parse_i64(req.param(1u64) ?? "") ?? 0i64
+                match try revoke_key_batch(user.id, slug, batch) {
+                    .Ok(res) => http.Response.json(200u16, res),
+                    .Err(e) => err_resp(e),
+                }
+            }
+            75u32 => {
+                match try require_user(req.bearer()) {
+                    .Ok(u) => http.Response.json(200u16, discord_status(u)),
+                    .Err(e) => err_resp(e),
+                }
+            }
+            76u32 => {
+                let user = try { require_user(req.bearer())? } catch { e => return with_cors(err_resp(e)) }
+                match try discord_disconnect(user.id) {
+                    .Ok(res) => http.Response.json(200u16, res),
                     .Err(e) => err_resp(e),
                 }
             }
