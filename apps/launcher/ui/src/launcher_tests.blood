@@ -1,0 +1,461 @@
+namespace launcher
+
+test "prices and sizes format" {
+    assert price_text(0) == "Free"
+    assert price_text(1999) == "$$19.99"
+    assert price_text(905) == "$$9.05"
+    assert size_text(8400) == "8.4 GB"
+    assert size_text(950) == "950 MB"
+}
+
+test "navigation and the primary action change state" {
+    let s = State.new()
+    let w = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Activate { id: ui.key("root").child("app").child("bar").child("nav").child("library") }, draw, on)
+    assert s.page == .Library
+    assert s.eng.games[3].state is .NotInstalled
+    let cmds = on(mut s, Msg.Act(3), ui.Cmds.new<Msg>())
+    assert cmds.is_empty()
+    assert s.eng.games[3].state is .Queued
+}
+
+test "store filters, pause, cancel, verify and redeem stand-in" {
+    let s = State.new()
+    let _ = on(mut s, Msg.Act(1), ui.Cmds.new<Msg>())
+    // The engine parks a paused download back in the queue.
+    assert s.eng.games[1].paused && s.eng.games[1].state is .Queued
+    let _ = on(mut s, Msg.Cancel(1), ui.Cmds.new<Msg>())
+    assert s.eng.games[1].state is .NotInstalled
+    let _ = on(mut s, Msg.Verify(0), ui.Cmds.new<Msg>())
+    assert s.eng.games[0].state is .Verifying
+    // A paid game is never granted by the UI alone: it only goes pending.
+    let _ = on(mut s, Msg.Act(6), ui.Cmds.new<Msg>())
+    assert s.eng.games[6].pending && !s.eng.games[6].owned
+    let _ = on(mut s, Msg.RedeemKey { value: "ABCDE-FGHIJ-KLMNO" }, ui.Cmds.new<Msg>())
+    let _ = on(mut s, Msg.Redeem, ui.Cmds.new<Msg>())
+    assert s.redeem_note.len() > 0 && s.eng.owned() == 6
+    assert s.eng.games[6].now_cents() == 1079
+}
+
+test "every page draws in light and dark" {
+    let s = State.new()
+    let w = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+    for dark in [false, true] {
+        s.dark = dark
+        for p in [Page.Home, Page.Store, Page.Library, Page.Downloads, Page.Settings, Page.Game] {
+            s.page = p
+            w.invalidate()
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        }
+    }
+    assert w.rect_of(ui.key("root")) is .Some(_)
+}
+
+test "sheets open and close, queue reorders, tabs and offline draw" {
+    let s = State.new()
+    let w = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+    let _ = on(mut s, Msg.Go(.Library), ui.Cmds.new<Msg>())
+    let _ = on(mut s, Msg.Menu(0), ui.Cmds.new<Msg>())
+    assert s.menu_open && s.menu_game == 0
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let _ = on(mut s, Msg.CloseLayer, ui.Cmds.new<Msg>())
+    assert !s.menu_open
+    let _ = on(mut s, Msg.CrashOpen, ui.Cmds.new<Msg>())
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    // Nothing is sent without the engine, so the sheet never claims it was.
+    let _ = on(mut s, Msg.SendReport, ui.Cmds.new<Msg>())
+    assert s.crash_open && !s.report_sent
+    let _ = on(mut s, Msg.CloseLayer, ui.Cmds.new<Msg>())
+    assert !s.crash_open
+
+    let _ = on(mut s, Msg.Act(3), ui.Cmds.new<Msg>())
+    let q = s.eng.queue()
+    assert q.len() >= 2
+    let last = q[q.len() - 1]
+    let _ = on(mut s, Msg.MoveUp(last), ui.Cmds.new<Msg>())
+    let q2 = s.eng.queue()
+    assert q2[q2.len() - 2] == last
+
+    for tab in 0..4 {
+        let _ = on(mut s, Msg.LibTab(tab), ui.Cmds.new<Msg>())
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    }
+    let _ = on(mut s, Msg.ToggleOffline, ui.Cmds.new<Msg>())
+    let _ = on(mut s, Msg.LibView(1), ui.Cmds.new<Msg>())
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert s.eng.offline_mode && s.lib_grid
+}
+
+test "account menu opens, toggles offline and closes" {
+    let s = State.new()
+    let w = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+    let _ = on(mut s, Msg.AccountMenu, ui.Cmds.new<Msg>())
+    assert s.account_open
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let _ = on(mut s, Msg.ToggleOffline, ui.Cmds.new<Msg>())
+    assert s.eng.offline_mode && s.account_open
+    let _ = on(mut s, Msg.Go(.Settings), ui.Cmds.new<Msg>())
+    assert !s.account_open && s.page == .Settings
+}
+
+test "home draws empty, offline, loading and crashed states" {
+    let w = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+    for variant in ["", "empty", "offline", "loading"] {
+        for dark in [false, true] {
+            let s = State.new()
+            s.dark = dark
+            apply_variant(mut s, variant)
+            w.invalidate()
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        }
+    }
+    let s = State.new()
+    assert continue_game(s.eng) is .Some(0)
+    assert s.eng.crash_code != 0
+    apply_variant(mut s, "empty")
+    assert continue_game(s.eng) is .None && s.eng.owned() == 0
+    let _ = on(mut s, Msg.Verify(8), ui.Cmds.new<Msg>())
+}
+
+test "store browse, search, sort, filters and empty results" {
+    let w = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+    let s = State.new()
+    s.page = .Store
+    assert featured(s.eng).len() == 4
+    let _ = on(mut s, Msg.Feat(false), ui.Cmds.new<Msg>())
+    assert s.feat == 3
+    for tab in 0..5 {
+        let _ = on(mut s, Msg.StoreTab(tab), ui.Cmds.new<Msg>())
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    }
+    let _ = on(mut s, Msg.StoreTag(4), ui.Cmds.new<Msg>())
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let _ = on(mut s, Msg.ClearFilters, ui.Cmds.new<Msg>())
+    assert s.store_tab == 0 && s.store_tag == 0
+
+    // Search is case-insensitive and covers developer and tags.
+    let _ = on(mut s, Msg.Search { value: "IRON GATE" }, ui.Cmds.new<Msg>())
+    assert store_results(s).len() == 1
+    let _ = on(mut s, Msg.Search { value: "a" }, ui.Cmds.new<Msg>())
+    let _ = on(mut s, Msg.StoreSort(1), ui.Cmds.new<Msg>())
+    let r = store_results(s)
+    assert r.len() > 2
+    for k in 1..r.len() { assert s.eng.games[r[k - 1]].now_cents() <= s.eng.games[r[k]].now_cents() }
+    let _ = on(mut s, Msg.StoreFilter(1), ui.Cmds.new<Msg>())
+    for i in store_results(s) { assert s.eng.games[i].price_cents == 0 }
+    for dark in [false, true] {
+        s.dark = dark
+        w.invalidate()
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    }
+    let _ = on(mut s, Msg.Search { value: "zzzz" }, ui.Cmds.new<Msg>())
+    assert store_results(s).len() == 0
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    for variant in ["offline", "loading"] {
+        let s2 = State.new()
+        s2.page = .Store
+        apply_variant(mut s2, variant)
+        w.invalidate()
+        let _ = w.step_with(s2, mut sh, ui.OutlineText {}, draw)
+    }
+}
+
+test "server catalog and entitlements decode and map" {
+    let games_json = r#"[{"slug":"tidewrights","title":"Tidewrights","developer":"Low Tide","description":"Build boats.","tags":["Sim","Cozy"],"os":["windows","linux"],"drm_mode":"DrmFree","price_cents":1499,"pwyw":false,"download_bytes":900000000,"installed_bytes":2100000000,"latest_version":"1.2.0","discord_invite":"","media":[],"art_from":"","art_to":"","owner_id":2,"publisher_key":"","support_webhook":"","checkout_url_template":"","webhook_secret_set":false,"discord_server_id":"","discord_owner_role_id":"","discord_release_webhook":""}]"#
+    let games = decode_games(games_json)?
+    assert games.len() == 1 && games[0].slug == "tidewrights" && games[0].tags == "Sim · Cozy"
+    assert games[0].drm_free && games[0].linux && !games[0].macos && games[0].size_mb == 2100
+    assert !games[0].owned && games[0].state is .NotInstalled
+    let ents = decode_entitlements(r#"[{"slug":"tidewrights","title":"Tidewrights","developer":"Low Tide","status":"active","drm_mode":"DrmFree","latest_version":"1.2.0","ticket":""}]"#)?
+    mark_owned(mut games, ents)
+    assert games[0].owned
+    // A revoked or pending entitlement never makes a game owned.
+    let off = decode_entitlements(r#"[{"slug":"tidewrights","title":"Tidewrights","developer":"Low Tide","status":"revoked","drm_mode":"DrmFree","latest_version":"1.2.0","ticket":""}]"#)?
+    mark_owned(mut games, off)
+    assert !games[0].owned
+    assert (try { decode_games("not json")?.len() } catch { _ => 99 }) == 99
+}
+
+test "an empty server catalog draws every page" {
+    let s = State.new()
+    s.eng.games = []
+    s.eng.q = og_engine.queue.new_queue()
+    s.eng.crash_code = 0
+    s.load_error = "The Open Games server could not be reached."
+    let w = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+    for p in [Page.Home, Page.Store, Page.Library, Page.Downloads, Page.Settings] {
+        s.page = p
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    }
+}
+
+test "game page: purchase states, screenshots and reviews" {
+    let w = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+    for variant in ["", "paid", "free", "pending", "failed"] {
+        for dark in [false, true] {
+            let s = State.new()
+            s.dark = dark
+            s.page = .Game
+            apply_variant(mut s, variant)
+            w.invalidate()
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        }
+    }
+    let s = State.new()
+    apply_variant(mut s, "failed")
+    let i = s.game
+    assert s.eng.games[i].checkout_failed && !s.eng.games[i].owned
+    let _ = on(mut s, Msg.RetryCheckout(i), ui.Cmds.new<Msg>())
+    assert s.eng.games[i].pending && !s.eng.games[i].checkout_failed && !s.eng.games[i].owned
+
+    let _ = on(mut s, Msg.ShotStep(false), ui.Cmds.new<Msg>())
+    assert s.shot == SHOTS - 1
+    let _ = on(mut s, Msg.Shot(1), ui.Cmds.new<Msg>())
+    assert s.shot == 1
+
+    // A review needs an entitlement: nothing posts for a game the user does not own.
+    let _ = on(mut s, Msg.ReviewText { value: "Great" }, ui.Cmds.new<Msg>())
+    let _ = on(mut s, Msg.PostReview, ui.Cmds.new<Msg>())
+    assert s.review_for == ""
+    let _ = on(mut s, Msg.Open(0), ui.Cmds.new<Msg>())
+    assert s.shot == 0
+    let _ = on(mut s, Msg.PostReview, ui.Cmds.new<Msg>())
+    assert s.review_for == "valheim"
+    let _ = on(mut s, Msg.EditReview, ui.Cmds.new<Msg>())
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let _ = on(mut s, Msg.OpenDiscord(0), ui.Cmds.new<Msg>())
+    assert s.pending_url.len() > 0
+}
+
+test "redeem formats keys and never grants; sign-in validates and masks" {
+    assert format_key("abcde fghij-klmno-pqrst") == "ABCDE-FGHIJ-KLMNO"
+    assert format_key("ab_c") == "ABC"
+    assert key_chars("ABCDE-FG") == 7
+    assert mask("hunter2") == "*******"
+    assert unmask("hunter", "******2") == "hunter2"
+    assert unmask("hunter2", "*****") == "hunte"
+    assert unmask("", "p") == "p"
+
+    let s = State.new()
+    let owned = s.eng.owned()
+    let _ = on(mut s, Msg.RedeemKey { value: "abcde-fg" }, ui.Cmds.new<Msg>())
+    assert s.redeem_key == "ABCDE-FG"
+    let _ = on(mut s, Msg.Redeem, ui.Cmds.new<Msg>())
+    assert s.redeem_state == 1
+    let _ = on(mut s, Msg.RedeemKey { value: "abcdefghijklmno" }, ui.Cmds.new<Msg>())
+    let _ = on(mut s, Msg.Redeem, ui.Cmds.new<Msg>())
+    assert s.redeem_state == 0 && s.redeem_note.len() > 0 && s.eng.owned() == owned
+
+    let _ = on(mut s, Msg.AuthTab(1), ui.Cmds.new<Msg>())
+    let _ = on(mut s, Msg.AuthSubmit, ui.Cmds.new<Msg>())
+    assert s.auth_error == "Choose a display name."
+    let _ = on(mut s, Msg.AuthName { value: "Zed" }, ui.Cmds.new<Msg>())
+    let _ = on(mut s, Msg.AuthEmail { value: "zed@example.com" }, ui.Cmds.new<Msg>())
+    let _ = on(mut s, Msg.AuthPass { value: "short" }, ui.Cmds.new<Msg>())
+    assert s.auth_pass == "short"
+    let _ = on(mut s, Msg.AuthSubmit, ui.Cmds.new<Msg>())
+    assert s.auth_error == "Use at least 12 characters for your password."
+
+    let w = ui.Scene.open<Msg>(4096, 1280.0, 800.0)
+    let sh = ui.FakeShell {}
+    for variant in ["", "offline", "signedout", "register", "autherror", "badkey", "redeemed"] {
+        for dark in [false, true] {
+            for p in [Page.Redeem, Page.SignIn] {
+                let s2 = State.new()
+                s2.dark = dark
+                s2.page = p
+                apply_variant(mut s2, variant)
+                w.invalidate()
+                let _ = w.step_with(s2, mut sh, ui.OutlineText {}, draw)
+            }
+        }
+    }
+}
+
+priv fn install_body(tmp: str) -> bool needs { std.sys.Fs, std.sys.Clock, og_engine.native.Http, og_engine.native.Ossl } fails { og_engine.install.InstallError, std.sys.IoError, std.Malformed } {
+    let depot = "${tmp}/depot"
+    let files: Vec<og_engine.install.SampleFile> = [og_engine.install.SampleFile { path: "bin/game", executable: true, parts: ["AAAA", "BBBB", "CCCC"] }]
+    let s = State.new()
+    s.src = Sources { depot: depot.clone(), library: "${tmp}/library" }
+    // Sky (index 3) is owned and not installed in the sample library.
+    let slug = s.eng.games[3].slug.clone()
+
+    // No publisher key: the engine is never asked and nothing installs.
+    let _ = on(mut s, Msg.Act(3), ui.Cmds.new<Msg>())
+    assert s.eng.games[3].state is .Queued
+    let _ = on(mut s, Msg.Act(1), ui.Cmds.new<Msg>())
+    let _ = on(mut s, Msg.Act(4), ui.Cmds.new<Msg>())
+    let n: u64 = 0
+    while pump(mut s) && n < 50 { n += 1 }
+    assert s.eng.games[3].sig_failed && s.eng.games[3].state is .NotInstalled
+    assert !std.sys.Fs.exists("${tmp}/library/${slug}")?
+
+    if !og_engine.trust.pq_ready() { return true }
+    let pk = og_engine.install.publish_sample(depot, slug, "main", s.eng.games[3].version, files)?
+
+    // A wrong key is refused by the engine and nothing is written.
+    let wrong = pk.clone()
+    wrong[0] = wrong[0] ^ 1u8
+    s.eng.games[3].publisher_pk = move wrong
+    s.eng.games[3].sig_failed = false
+    let _ = on(mut s, Msg.Act(3), ui.Cmds.new<Msg>())
+    n = 0
+    while pump(mut s) && n < 50 { n += 1 }
+    assert s.eng.games[3].sig_failed && !(s.eng.games[3].state is .Ready)
+    assert !std.sys.Fs.exists("${tmp}/library/${slug}")?
+
+    // The right key installs, and only the engine's verify makes it Ready.
+    s.eng.games[3].publisher_pk = move pk
+    s.eng.games[3].sig_failed = false
+    let _ = on(mut s, Msg.Act(3), ui.Cmds.new<Msg>())
+    n = 0
+    while pump(mut s) && n < 50 { n += 1 }
+    assert s.eng.games[3].state is .Ready && !s.eng.games[3].sig_failed
+    assert std.sys.Fs.read_text("${tmp}/library/${slug}/bin/game")? == "AAAABBBBCCCC"
+    assert og_engine.queue.index_of(s.eng.q, slug).is_none()
+    true
+}
+
+test "download worker installs through the engine and refuses unverified builds" {
+    provide { std.sys.Host, og_engine.native.Http, og_engine.native.Ossl } {
+        let tmp = std.r#test.TempDir.with_prefix("og-launcher")?
+        let dir = tmp.path()
+        let ok = try { install_body(dir)? } catch { _ => false }
+        tmp.close_quiet()
+        assert ok
+    }
+}
+
+test "account answers: refusals, intents and checkout addresses" {
+    assert refusal_text(401, r#"{"message":"Wrong email or password."}"#) == "Wrong email or password."
+    assert refusal_text(401, "<html>") == "Sign in to continue."
+    assert refusal_text(500, "") == "The Open Games server refused the request (500)."
+    let it = decode_intent(r#"{"id":"int_42","slug":"saltwind","status":"pending","checkout_url":"https://pay.example/c/42"}"#)?
+    assert it.status == "pending" && id_ok(it.id) && checkout_url_ok(it.checkout_url)
+    // Only https checkout pages are opened, and intent ids cannot carry path tricks.
+    assert !checkout_url_ok("http://pay.example/c/42") && !checkout_url_ok("file:///etc/passwd") && !checkout_url_ok("javascript:alert(1)")
+    assert !id_ok("../auth/me") && !id_ok("a b") && !id_ok("")
+    assert (try { decode_intent("nope")?.id } catch { _ => "bad" }) == "bad"
+}
+
+test "without a server nothing is granted or sent" {
+    provide { og_engine.native.Http } {
+        let s = State.new()
+        s.auth_email = "a@example.com"
+        s.auth_pass = "correct horse battery"
+        let _ = on(mut s, Msg.AuthSubmit, ui.Cmds.new<Msg>())
+        assert s.auth_error == AUTH_NEEDS_SERVER
+        assert s.eng.server.len() == 0 && s.src.token.len() == 0
+    }
+}
+
+/// End to end against the mock API server behind HTTPS. Runs only where OG_E2E_BASE is set
+/// (the launcher-e2e CI job, which trusts a throwaway certificate inside that job only).
+priv fn e2e_body(base: str) -> bool needs { og_engine.native.Http } fails { ServerError, CatalogError } {
+    // A wrong password is refused with the server's own words and no token.
+    let bad = try { sign_in(base, false, "", "player@example.com", "wrong-password")?.len() } catch { _ => 0 }
+    assert bad == 0
+    let token = sign_in(base, false, "", "player@example.com", "playerpass")?
+    let s = State.new()
+    s.eng.load(base, token)?
+    assert s.eng.server == base && s.eng.user.len() > 0 && s.eng.games.len() > 3
+    let tide = game_index(s.eng, "factorio") ?? 999
+    let kiln = game_index(s.eng, "baba-is-you") ?? 999
+    let glass = game_index(s.eng, "sky") ?? 999
+    assert tide != 999 && kiln != 999 && glass != 999
+    // Active entitlement is owned; the revoked one is not.
+    assert s.eng.games[tide].owned && !s.eng.games[kiln].owned && !s.eng.games[glass].owned
+
+    // Claim a free game.
+    assert s.eng.games[glass].price_cents == 0
+    claim_free(mut s.eng, token, "sky")?
+    assert s.eng.games[glass].owned
+
+    // A made-up key is refused and grants nothing; the real one grants its game once.
+    let refused = try { redeem_key(mut s.eng, token, "AAAAA-BBBBB-CCCCC")?.len() } catch { _ => 0 }
+    assert refused == 0 && !s.eng.games[kiln].owned
+    assert redeem_key(mut s.eng, token, "MOCK-KILN-0001")? == "baba-is-you"
+    assert s.eng.games[kiln].owned
+    let again = try { redeem_key(mut s.eng, token, "MOCK-KILN-0001")?.len() } catch { _ => 0 }
+    assert again == 0
+
+    // Paid checkout: not owned while the intent is pending, owned only after the server settles it.
+    let paid: u64 = 999
+    for i in 0..s.eng.games.len() { if paid == 999 && !s.eng.games[i].owned && s.eng.games[i].price_cents > 0 { paid = i } }
+    assert paid != 999
+    let slug = s.eng.games[paid].slug.clone()
+    let it = request_intent(base, token, slug)?
+    assert it.status == "pending" && read_intent(base, token, it.id)?.status == "pending"
+    // The mock's checkout address is a relative path, which the launcher must refuse to open.
+    assert !checkout_url_ok(it.checkout_url)
+    let opened = try { open_intent(base, token, slug)?.id.len() } catch { _ => 0 }
+    assert opened == 0
+    refresh_owned(mut s.eng, token)?
+    assert !s.eng.games[paid].owned
+    let mb: u64 = 1048576
+    let settled = try { og_engine.http.post("${base}/api/mock/settle", "", "{\"id\":\"${it.id}\",\"paid\":true}", mb)?.status } catch { _ => 0 }
+    assert settled == 204 || settled == 200
+    assert read_intent(base, token, it.id)?.status == "active"
+    refresh_owned(mut s.eng, token)?
+    assert s.eng.games[paid].owned
+
+    // After log out the token no longer reads the library.
+    log_out(base, token)
+    let after: u64 = try { refresh_owned(mut s.eng, token)?; 1 } catch { _ => 0 }
+    assert after == 0
+    true
+}
+
+test "e2e: sign in, claim, redeem and checkout against the mock server over https" {
+    provide { std.sys.Host, og_engine.native.Http } {
+        let base = std.sys.Env.var("OG_E2E_BASE") ?? ""
+        if base.len() > 0 {
+            let ok = try { e2e_body(base)? } catch { _ => false }
+            assert ok
+        }
+    }
+}
+
+test "publisher key hex round trip and bad input" {
+    let k: Vec<u8> = [0u8, 1u8, 0xABu8, 0xFFu8]
+    assert to_hex(k) == "0001abff"
+    assert from_hex("0001abff\n") == k
+    // Odd length, upper case or junk gives no key at all, never a partial one.
+    assert from_hex("abc").len() == 0 && from_hex("zz").len() == 0 && from_hex("AB").len() == 0
+}
+
+test "art: the middle cut keeps the centre of a picture at the asked shape" {
+    // 6 by 2 pixels, each pixel's red channel is its column.
+    let px: Vec<u8> = []
+    for _ in 0..2u64 { for x in 0..6u64 { px.push_bytes([x.to_u8(), 0u8, 0u8, 255u8]) } }
+    let img = image.Image { w: 6u32, h: 2u32, pixels: move px }
+    let (wide, w, h) = cut_middle(img, 2, 2)
+    assert w == 2 && h == 2 && wide.len() == 16
+    assert wide[0] == 2u8 && wide[4] == 3u8
+    let (tall, tw, th) = cut_middle(img, 6, 1)
+    assert tw == 6 && th == 1 && tall.len() == 24
+    let (none, nw, _) = cut_middle(img, 0, 1)
+    assert nw == 0 && none.len() == 0
+}
+
+test "art: the sample catalog names a cover and three screenshots per game, all https" {
+    let s = State.new()
+    for g in s.eng.games {
+        assert g.media.len() == 4
+        for m in g.media { assert m.starts_with("https://") }
+        assert g.art_plain.is_none() && art_wide_of(g, 0).is_none()
+    }
+}

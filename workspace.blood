@@ -7,7 +7,9 @@ Workspace {
         "pkg/sdk"
         "apps/cli"
         "apps/server"
-        "apps/launcher"
+        "apps/launcher-engine"
+        "apps/launcher/ui"
+        "apps/web"
     ]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }

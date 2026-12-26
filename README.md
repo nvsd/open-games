@@ -20,7 +20,9 @@ An open-source, **0%-developer-cut** Steam replacement built end-to-end in [Bloo
 - [`pkg/sdk`](pkg/sdk) — C-ABI shared library (`libopengames`) + generated C header (`opengames.h`) for offline `ML-DSA-65` entitlement verification from any game engine (Unreal, Unity, Godot, C++, Rust, Blood).
 - [`apps/cli`](apps/cli) — `og` developer & power-user CLI (`keygen`, `inspect`, `push`, `install`, `verify`) supporting both local (`--store`) and remote (`--remote` + `--token`) depots.
 - [`apps/server`](apps/server) — All-Blood HTTP API server: auth (PBKDF2-SHA256 + bearer sessions + device `X25519MLKEM768` keys), catalog & verified-owner reviews, ML-DSA-65 signed entitlements, Model B payments (Free/PWYW, single-use redeem keys, HMAC-SHA256 external payment webhooks with refund revocation), HTTP depot/chunk broker (`HEAD`/`PUT`/`GET`), and Discord owner role-sync.
-- [`apps/launcher`](apps/launcher) — Native GPU desktop launcher built with Blood `pkg/ui`.
+- [`apps/launcher`](apps/launcher) — Native GPU desktop launcher built with Blood `pkg/ui` (Store, Library, Downloads, Settings). Runs on a sample catalog until it is connected to `apps/server`.
+- [`apps/launcher-engine`](apps/launcher-engine) — `og_engine`: download queue, install/update/repair planning, `opengames://` handling, launching and crash capture, HTTPS through libcurl/WinHTTP. Still uses a provisional manifest format; to be switched to `pkg/depot`.
+- [`apps/web`](apps/web) — Server-rendered web store, account pages and developer portal (`/dev`), no JavaScript. Runs on mock data until `OG_API_URL` points at a server whose shapes it matches.
 
 ## Development
 
@@ -33,6 +35,7 @@ blood test
 blood build cli.main -o target/og
 blood build server.main -o target/og-server
 blood build launcher.main -o target/og-launcher
+blood build og.web.main -o target/og-web
 blood build sdk --emit cdylib --emit-header target/opengames.h -o target/libopengames.dylib
 ```
 
