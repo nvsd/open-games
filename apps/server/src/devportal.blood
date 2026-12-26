@@ -29,6 +29,8 @@ pub struct DevGameRes {
     pub game: DevGameRow
     pub checkout_url_template: str
     pub webhook_secret_set: bool
+    pub tags: Vec<str>
+    pub media: Vec<str>
 }
 
 @derive(std.Json)
@@ -41,6 +43,9 @@ pub struct UpdateGameReq {
     pub os_support: str = "windows,macos,linux"
     pub discord_invite: str = ""
     pub support_webhook: str = ""
+    /// Up to 8 short tags and up to 12 https image addresses (cover first).
+    pub tags: Vec<str> = []
+    pub media: Vec<str> = []
 }
 
 @derive(sql.Row)
@@ -87,6 +92,134 @@ pub struct DiscordStatusRes {
     pub discord_id: str
 }
 
+@derive(sql.Row)
+struct ExtrasRow {
+    tags: str
+    media: str
+}
+
+pub struct GameExtras {
+    pub tags: Vec<str>
+    pub media: Vec<str>
+}
+
+fn join_lines(parts: Vec<str>, sep: str) -> str {
+    let out = ""
+    for p in parts {
+        if !out.is_empty() { out.push(sep) }
+        out.push(p.trim())
+    }
+    out
+}
+
+fn split_kept(text: str, sep: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for part in text.split(sep) {
+        let one = part.trim()
+        if !one.is_empty() { out.push(one.clone()) }
+    }
+    out
+}
+
+/// A listing's tags and images, empty when none were saved.
+pub fn game_extras(game_slug: str) -> GameExtras needs { sql.Db } fails { ApiErr } {
+    let found = try {
+        sql"SELECT tags, media FROM game_extras WHERE game_slug = $game_slug".query_opt<ExtrasRow>()?
+    } catch {
+        _ => fail api_err(500u16, "db_error", "listing details lookup failed")
+    }
+    match move found {
+        .Some(x) => GameExtras { tags: split_kept(x.tags, ","), media: split_kept(x.media, "\n") },
+        .None => GameExtras { tags: Vec.new<str>(), media: Vec.new<str>() },
+    }
+}
+
+/// A catalogue entry: the listing, plus its tags, images, and the size and version of the
+/// newest published build on the main channel.
+@derive(std.Json, Eq, Show)
+pub struct GameListing {
+    pub id: i64
+    pub slug: str
+    pub title: str
+    pub developer: str
+    pub description: str
+    pub drm_free: bool
+    pub price_cents: i64
+    pub os_support: str
+    pub discord_invite: str
+    pub publisher_mldsa_pub_hex: str
+    pub owner_user_id: i64
+    pub tags: Vec<str>
+    pub media: Vec<str>
+    pub latest_version: str
+    pub download_bytes: i64
+    pub installed_bytes: i64
+}
+
+@derive(sql.Row)
+struct LatestRow {
+    version: str
+}
+
+@derive(sql.Row)
+struct SizeRow {
+    raw_bytes: i64
+    stored_bytes: i64
+}
+
+pub fn listing_of(g: GameRow) -> GameListing needs { sql.Db } fails { ApiErr } {
+    let slug = g.slug.clone()
+    let extras = game_extras(slug)?
+    let yes = true
+    let latest = try {
+        sql"SELECT version FROM releases WHERE game_slug = $slug AND channel = 'main' AND published = $yes ORDER BY id DESC LIMIT 1".query_opt<LatestRow>()?
+    } catch {
+        _ => fail api_err(500u16, "db_error", "latest release lookup failed")
+    }
+    let version = match move latest {
+        .Some(r) => r.version.clone(),
+        .None => "",
+    }
+    let raw: i64 = 0i64
+    let stored: i64 = 0i64
+    if !version.is_empty() {
+        let ver = version.clone()
+        let size = try {
+            sql"SELECT raw_bytes, stored_bytes FROM release_sizes WHERE game_slug = $slug AND channel = 'main' AND version = $ver".query_opt<SizeRow>()?
+        } catch {
+            _ => fail api_err(500u16, "db_error", "release size lookup failed")
+        }
+        if size is .Some(sz) {
+            raw = sz.raw_bytes
+            stored = sz.stored_bytes
+        }
+    }
+    GameListing {
+        id: g.id, slug: g.slug.clone(), title: g.title.clone(), developer: g.developer.clone(), description: g.description.clone(),
+        drm_free: g.drm_free, price_cents: g.price_cents, os_support: g.os_support.clone(), discord_invite: g.discord_invite.clone(),
+        publisher_mldsa_pub_hex: g.publisher_mldsa_pub_hex.clone(), owner_user_id: g.owner_user_id,
+        tags: extras.tags.clone(), media: extras.media.clone(), latest_version: version, download_bytes: stored, installed_bytes: raw,
+    }
+}
+
+/// Catalogue filters beyond the search text: operating system, free or paid, and tag.
+pub fn listing_matches(l: GameListing, os: str, price: str, tag: str) -> bool {
+    if price == "free" && l.price_cents != 0i64 { return false }
+    if price == "paid" && l.price_cents == 0i64 { return false }
+    if !os.is_empty() {
+        let found = false
+        for part in l.os_support.split(",") { if part.trim() == os { found = true } }
+        if !found { return false }
+    }
+    if !tag.is_empty() {
+        let found = false
+        let want = std.text.ascii_lower_str(tag)
+        for t in l.tags { if std.text.ascii_lower_str(t) == want { found = true } }
+        if !found { return false }
+    }
+    true
+}
+
 fn owned_game(owner_id: i64, game_slug: str) -> DevGameRow needs { sql.Db } fails { ApiErr } {
     let found = try {
         sql"SELECT id, slug, title, developer, description, drm_free, price_cents, os_support, discord_invite, discord_guild_id, discord_owner_role_id, discord_release_webhook, support_webhook, publisher_mldsa_pub_hex, owner_user_id FROM games WHERE slug = $game_slug"
@@ -119,9 +252,10 @@ pub fn list_dev_games(owner_id: i64) -> Vec<DevGameRes> needs { sql.Db } fails {
         } catch {
             _ => fail api_err(500u16, "db_error", "adapter lookup failed")
         }
+        let extras = game_extras(slug)?
         match move adapter {
-            .Some(a) => out.push(DevGameRes { game: move g, checkout_url_template: a.checkout_url_template.clone(), webhook_secret_set: true }),
-            .None => out.push(DevGameRes { game: move g, checkout_url_template: "", webhook_secret_set: false }),
+            .Some(a) => out.push(DevGameRes { game: move g, checkout_url_template: a.checkout_url_template.clone(), webhook_secret_set: true, tags: extras.tags.clone(), media: extras.media.clone() }),
+            .None => out.push(DevGameRes { game: move g, checkout_url_template: "", webhook_secret_set: false, tags: extras.tags.clone(), media: extras.media.clone() }),
         }
     }
     out
@@ -138,6 +272,26 @@ pub fn update_game(owner_id: i64, game_slug: str, req: UpdateGameReq) -> DevGame
     }
     if !req.support_webhook.is_empty() && !req.support_webhook.starts_with("https://") {
         fail api_err(400u16, "invalid_input", "support_webhook must be an https:// URL")
+    }
+    if req.tags.len() > 8u64 || req.media.len() > 12u64 {
+        fail api_err(400u16, "invalid_input", "at most 8 tags and 12 images")
+    }
+    for t in req.tags {
+        if t.trim().is_empty() || t.len() > 32u64 || t.contains(",") || t.contains("\n") {
+            fail api_err(400u16, "invalid_input", "a tag is 1 to 32 characters with no comma")
+        }
+    }
+    for m in req.media {
+        if !m.starts_with("https://") || m.len() > 500u64 || m.contains("\n") || m.contains(" ") {
+            fail api_err(400u16, "invalid_input", "images must be https:// addresses")
+        }
+    }
+    let tags_text = join_lines(req.tags, ",")
+    let media_text = join_lines(req.media, "\n")
+    try {
+        let _ = sql"INSERT INTO game_extras(game_slug, tags, media) VALUES($game_slug, $tags_text, $media_text) ON CONFLICT(game_slug) DO UPDATE SET tags = excluded.tags, media = excluded.media".exec()?
+    } catch {
+        _ => fail api_err(500u16, "db_error", "failed to save tags and images")
     }
     let title = req.title.clone()
     let dev = req.developer.clone()

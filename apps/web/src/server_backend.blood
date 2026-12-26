@@ -40,6 +40,11 @@ struct SvGame {
     discord_invite: str = ""
     publisher_mldsa_pub_hex: str = ""
     owner_user_id: u64 = 0
+    tags: Vec<str> = []
+    media: Vec<str> = []
+    latest_version: str = ""
+    download_bytes: u64 = 0
+    installed_bytes: u64 = 0
 }
 
 @derive(std.Json)
@@ -161,6 +166,8 @@ struct SvDevGame {
     game: SvDevGameRow
     checkout_url_template: str = ""
     webhook_secret_set: bool = false
+    tags: Vec<str> = []
+    media: Vec<str> = []
 }
 
 @derive(std.Json)
@@ -173,6 +180,8 @@ struct SvUpdateGameReq {
     os_support: str
     discord_invite: str
     support_webhook: str
+    tags: Vec<str>
+    media: Vec<str>
 }
 
 @derive(std.Json)
@@ -217,17 +226,21 @@ priv fn sv_os_list(os_support: str) -> Vec<str> {
     out
 }
 
-priv fn sv_game(g: SvGame, latest_version: str) -> Game {
+priv fn sv_game(g: SvGame) -> Game {
     Game {
         slug: g.slug.clone(),
         title: g.title.clone(),
         developer: g.developer.clone(),
         description: g.description.clone(),
+        tags: g.tags.clone(),
         os: sv_os_list(g.os_support),
         drm_mode: if g.drm_free { "DrmFree" } else { "PlatformLicense" },
         price_cents: g.price_cents,
-        latest_version: latest_version.clone(),
+        download_bytes: g.download_bytes,
+        installed_bytes: g.installed_bytes,
+        latest_version: g.latest_version.clone(),
         discord_invite: g.discord_invite.clone(),
+        media: g.media.clone(),
         owner_id: g.owner_user_id,
         publisher_key: g.publisher_mldsa_pub_hex.clone(),
     }
@@ -240,10 +253,12 @@ priv fn sv_dev_game(d: SvDevGame) -> Game {
         title: g.title.clone(),
         developer: g.developer.clone(),
         description: g.description.clone(),
+        tags: d.tags.clone(),
         os: sv_os_list(g.os_support),
         drm_mode: if g.drm_free { "DrmFree" } else { "PlatformLicense" },
         price_cents: g.price_cents,
         discord_invite: g.discord_invite.clone(),
+        media: d.media.clone(),
         owner_id: g.owner_user_id,
         publisher_key: g.publisher_mldsa_pub_hex.clone(),
         support_webhook: g.support_webhook.clone(),
@@ -269,28 +284,6 @@ priv fn sv_batch(b: SvKeyBatch) -> KeyBatch {
     KeyBatch { id: b.id, slug: b.game_slug.clone(), count: b.key_count, redeemed: b.redeemed, created: "", revoked: b.revoked }
 }
 
-/// The server filters by `q` and `drm_free` only, so operating system and price are
-/// applied here. No listing carries tags yet, so a tag filter matches nothing.
-priv fn sv_keep(g: Game, query: GameQuery) -> bool {
-    if query.tag.len() > 0 { return false }
-    if query.price == "free" && g.price_cents != 0 { return false }
-    if query.price == "paid" && g.price_cents == 0 { return false }
-    if query.os.len() > 0 {
-        let found: bool = false
-        for one in g.os { if one == query.os { found = true } }
-        if !found { return false }
-    }
-    true
-}
-
-/// The newest published version on the main channel, or empty. Releases arrive newest first.
-priv fn sv_latest(releases: Vec<SvRelease>) -> str {
-    for r in releases {
-        if r.published && r.channel == "main" { return r.version.clone() }
-    }
-    ""
-}
-
 priv fn sv_intent(i: SvIntent) -> CheckoutIntent {
     let status: str = if i.status == "completed" { "active" } else if i.status == "pending" { "pending" } else { "failed" }
     CheckoutIntent { id: i.id.clone(), slug: i.game_slug.clone(), status, checkout_url: i.checkout_url.clone() }
@@ -309,14 +302,13 @@ priv fn sv_entitlement(base: str, e: SvEntitlement) -> Entitlement needs { http.
     let g: SvGame = sv_one_game(base, e.game_slug) catch {
         ApiError { .. } => SvGame { slug: e.game_slug.clone(), title: e.game_slug.clone() }
     }
-    let latest: str = try { sv_latest(sv_releases(base, e.game_slug)?) } catch { ApiError { .. } => "" }
     Entitlement {
         slug: e.game_slug.clone(),
         title: g.title.clone(),
         developer: g.developer.clone(),
         status: if e.active { "active" } else { "revoked" },
         drm_mode: if g.drm_free { "DrmFree" } else { "PlatformLicense" },
-        latest_version: latest,
+        latest_version: g.latest_version.clone(),
         ticket: e.ticket_json.clone(),
     }
 }
@@ -349,18 +341,13 @@ pub layer Backend.Server(move base: str): Backend needs { http.Client } {
     }
     fn games(query: GameQuery) -> Vec<Game> fails { ApiError } {
         let drm: str = if query.drm_free { "1" } else { "" }
-        let rows: Vec<SvGame> = get<Vec<SvGame>>(base, "/api/games?q=${enc(query.q)}&drm_free=${drm}", "")?
+        let rows: Vec<SvGame> = get<Vec<SvGame>>(base, "/api/games?q=${enc(query.q)}&drm_free=${drm}&os=${enc(query.os)}&price=${enc(query.price)}&tag=${enc(query.tag)}", "")?
         let out: Vec<Game> = []
-        for row in rows {
-            let g: Game = sv_game(row, "")
-            if sv_keep(g, query) { out.push(g) }
-        }
+        for row in rows { out.push(sv_game(row)) }
         out
     }
     fn game(slug: str) -> Game fails { ApiError } {
-        let g: SvGame = sv_one_game(base, slug)?
-        let latest: str = try { sv_latest(sv_releases(base, slug)?) } catch { ApiError { .. } => "" }
-        sv_game(g, latest)
+        sv_game(sv_one_game(base, slug)?)
     }
     fn changelogs(slug: str) -> Vec<Changelog> fails { ApiError } {
         let out: Vec<Changelog> = []
@@ -444,7 +431,7 @@ pub layer Backend.Server(move base: str): Backend needs { http.Client } {
             })
             let _ = send(base, true, "/api/games", tok, body)?
         }
-        // Tags, media, sizes and pay-what-you-want are not kept by the server yet.
+        // Pay-what-you-want amounts are not kept by the server yet.
         let edit: str = std.json.encode(SvUpdateGameReq {
             title: game.title.clone(),
             developer: game.developer.clone(),
@@ -454,6 +441,8 @@ pub layer Backend.Server(move base: str): Backend needs { http.Client } {
             os_support: sv_os_csv(game.os),
             discord_invite: game.discord_invite.clone(),
             support_webhook: game.support_webhook.clone(),
+            tags: game.tags.clone(),
+            media: game.media.clone(),
         })
         let _ = send(base, true, "/api/dev/games/${slug}", tok, edit)?
         let cfg: str = std.json.encode(SvDiscordConfigReq { discord_guild_id: game.discord_server_id.clone(), discord_owner_role_id: game.discord_owner_role_id.clone(), discord_release_webhook: game.discord_release_webhook.clone() })
@@ -507,24 +496,20 @@ pub layer Backend.Server(move base: str): Backend needs { http.Client } {
     }
 }
 
-test "server backend: catalogue rows become games and filters apply here" {
+test "server backend: catalogue rows become games" {
     provide { http.Client.Stub(.empty()), Backend.Server("http://api.test") } {
-        http.ClientStubCtrl.on_get("/api/games", 200, r#"[{"id":2,"slug":"paid","title":"Paid","developer":"D","description":"","drm_free":false,"price_cents":999,"os_support":"windows","discord_invite":"","publisher_mldsa_pub_hex":"","owner_user_id":7},{"id":1,"slug":"kiln","title":"Kiln","developer":"D","description":"d","drm_free":true,"price_cents":0,"os_support":"windows, linux","discord_invite":"","publisher_mldsa_pub_hex":"ab","owner_user_id":7}]"#)
+        http.ClientStubCtrl.on_get("/api/games", 200, r#"[{"id":2,"slug":"paid","title":"Paid","developer":"D","description":"","drm_free":false,"price_cents":999,"os_support":"windows","discord_invite":"","publisher_mldsa_pub_hex":"","owner_user_id":7,"tags":[],"media":[],"latest_version":"","download_bytes":0,"installed_bytes":0},{"id":1,"slug":"kiln","title":"Kiln","developer":"D","description":"d","drm_free":true,"price_cents":0,"os_support":"windows, linux","discord_invite":"","publisher_mldsa_pub_hex":"ab","owner_user_id":7,"tags":["Cozy"],"media":["https://img.example/c.jpg"],"latest_version":"1.1.0","download_bytes":51,"installed_bytes":3024}]"#)
         let all: Vec<Game> = Backend.games(GameQuery {})?
         assert all.len() == 2
         assert all[0].drm_mode == "PlatformLicense"
         assert all[1].os.len() == 2 && all[1].os[1] == "linux"
-        let free: Vec<Game> = Backend.games(GameQuery { price: "free" })?
-        assert free.len() == 1 && free[0].slug == "kiln"
-        let linux: Vec<Game> = Backend.games(GameQuery { os: "linux" })?
-        assert linux.len() == 1 && linux[0].slug == "kiln"
-        assert Backend.games(GameQuery { tag: "roguelike" })?.len() == 0
+        assert all[1].tags[0] == "Cozy" && all[1].media.len() == 1 && all[1].latest_version == "1.1.0" && all[1].installed_bytes == 3024
     }
 }
 
 test "server backend: game page data, errors and unsupported calls" {
     provide { http.Client.Stub(.empty()), Backend.Server("http://api.test") } {
-        http.ClientStubCtrl.on_get("/api/games/kiln", 200, r#"{"id":1,"slug":"kiln","title":"Kiln","developer":"D","description":"d","drm_free":true,"price_cents":0,"os_support":"windows,macos,linux","discord_invite":"","publisher_mldsa_pub_hex":"","owner_user_id":1}"#)
+        http.ClientStubCtrl.on_get("/api/games/kiln", 200, r#"{"id":1,"slug":"kiln","title":"Kiln","developer":"D","description":"d","drm_free":true,"price_cents":0,"os_support":"windows,macos,linux","discord_invite":"","publisher_mldsa_pub_hex":"","owner_user_id":1,"latest_version":"1.1.0"}"#)
         http.ClientStubCtrl.on_get("/api/games/kiln/releases", 200, r#"[{"id":3,"game_slug":"kiln","channel":"main","version":"1.2.0","changelog":"","scan_status":"pending","scan_summary":"","binaries_json":"[]","published":false},{"id":2,"game_slug":"kiln","channel":"main","version":"1.1.0","changelog":"Fixes","scan_status":"clean","scan_summary":"","binaries_json":"[]","published":true}]"#)
         assert Backend.game("kiln")?.latest_version == "1.1.0"
         let logs: Vec<Changelog> = Backend.changelogs("kiln")?
@@ -556,7 +541,6 @@ test "server backend: account, library and checkout shapes" {
         assert Backend.discord("tok-1")?.username == "d123"
         http.ClientStubCtrl.on_get("/api/me/entitlements", 200, r#"[{"id":1,"game_slug":"kiln","user_id":4,"rail":"free","external_ref":"","active":true,"issued_at":1,"ticket_json":"{}","ticket_sig_hex":"aa"}]"#)
         http.ClientStubCtrl.on_get("/api/games/kiln", 200, r#"{"id":1,"slug":"kiln","title":"Kiln","developer":"D","description":"d","drm_free":true,"price_cents":0,"os_support":"windows","discord_invite":"","publisher_mldsa_pub_hex":"","owner_user_id":1}"#)
-        http.ClientStubCtrl.on_get("/api/games/kiln/releases", 200, "[]")
         let lib: Vec<Entitlement> = Backend.entitlements("tok-1")?
         assert lib.len() == 1 && lib[0].title == "Kiln" && lib[0].status == "active"
         http.ClientStubCtrl.on_get("/api/checkout/intent/abc", 200, r#"{"id":"abc","game_slug":"kiln","user_id":4,"provider":"external","checkout_url":"https://pay.example/abc","status":"completed","external_ref":"x"}"#)

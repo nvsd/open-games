@@ -5,7 +5,7 @@
 /// here uses Blood's own TLS.
 namespace launcher
 
-/// `GET /api/games` entry. The server keeps no tags, media or sizes yet.
+/// `GET /api/games` entry.
 @derive(std.Json)
 pub struct ApiGame {
     pub slug: str = ""
@@ -19,6 +19,13 @@ pub struct ApiGame {
     pub discord_invite: str = ""
     /// The publisher's ML-DSA-65 public key in hex, empty until the developer registers one.
     pub publisher_mldsa_pub_hex: str = ""
+    pub tags: Vec<str> = []
+    /// https image addresses, the cover first.
+    pub media: Vec<str> = []
+    /// Newest published build on the main channel, empty when there is none.
+    pub latest_version: str = ""
+    pub download_bytes: u64 = 0
+    pub installed_bytes: u64 = 0
 }
 
 /// `GET /api/me/entitlements` entry. The signed ticket stays on the server side for now.
@@ -70,13 +77,19 @@ priv fn has_os(os_support: str, want: str) -> bool {
 /// A server listing as the views show it. Install state starts as not installed. The
 /// publisher key is what every build of the game is verified against before it installs.
 pub fn game_of(a: ApiGame) -> Game {
+    let tags = ""
+    for i in 0..a.tags.len() {
+        if i > 0 { tags = "${tags} · " }
+        tags = "${tags}${a.tags[i]}"
+    }
+    let mb: u64 = 1000000
     Game {
-        slug: a.slug.clone(), title: a.title.clone(), developer: a.developer.clone(), blurb: a.description.clone(), tags: "",
-        price_cents: a.price_cents, drm_free: a.drm_free, size_mb: 0,
-        // Until the release list is read, ask the depot for whatever the channel points at.
-        version: "latest", owned: false, state: .NotInstalled,
+        slug: a.slug.clone(), title: a.title.clone(), developer: a.developer.clone(), blurb: a.description.clone(), tags,
+        price_cents: a.price_cents, drm_free: a.drm_free, size_mb: a.installed_bytes / mb,
+        // With no published version known, ask the depot for whatever the channel points at.
+        version: if a.latest_version.len() > 0 { a.latest_version.clone() } else { "latest" }, owned: false, state: .NotInstalled,
         windows: has_os(a.os_support, "windows"), macos: has_os(a.os_support, "macos"), linux: has_os(a.os_support, "linux"), updated: "",
-        publisher_pk: og_engine.install.hex_decode(a.publisher_mldsa_pub_hex) ?? [], discord_invite: a.discord_invite.clone(),
+        publisher_pk: og_engine.install.hex_decode(a.publisher_mldsa_pub_hex) ?? [], download_mb: a.download_bytes / mb, media: a.media.clone(), discord_invite: a.discord_invite.clone(),
     }
 }
 

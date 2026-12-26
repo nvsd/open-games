@@ -196,10 +196,13 @@ pub fn game_page(ctx: Ctx, req: http.Request, slug: str) -> http.Response needs 
     s.push("<section class='tray'><div class='tray__head'>${eyebrow("ok", "Details")}</div><div class='card og-kv'>")
     s.push(kv("Developer", esc(g.developer)))
     s.push(kv("Runs on", os_line(g)))
-    s.push(kv("Download size", "<span class='mono'>${size_h(g.download_bytes)}</span>"))
-    s.push(kv("Installed size", "<span class='mono'>${size_h(g.installed_bytes)}</span>"))
+    // Sizes and the build number exist only once a build is published.
+    if g.installed_bytes > 0 {
+        s.push(kv("Download size", "<span class='mono'>${size_h(g.download_bytes)}</span>"))
+        s.push(kv("Installed size", "<span class='mono'>${size_h(g.installed_bytes)}</span>"))
+    }
     s.push(kv("DRM", drm_label(g.drm_mode)))
-    s.push(kv("Latest build", "<span class='mono'>${esc(g.latest_version)}</span>"))
+    s.push(kv("Latest build", if g.latest_version.len() > 0 { "<span class='mono'>${esc(g.latest_version)}</span>" } else { "<span class='muted'>None published yet</span>" }))
     if g.review_count > 0 { s.push(kv("Reviews", "<span class='mono'>${g.rating}%</span> positive of <span class='mono'>${g.review_count}</span>")) }
     s.push("</div></section>")
     if g.discord_invite.starts_with("https://") {

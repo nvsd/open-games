@@ -70,6 +70,14 @@ pub fn record_uploaded_release(
     } catch {
         _ => fail api_err(500u16, "db_error", "failed to record release")
     }
+    // Sizes come from the signed manifest, so the catalogue can show them once published.
+    let raw_bytes = manifest.total_raw_bytes.to_i64()
+    let stored_bytes = manifest.total_stored_bytes.to_i64()
+    try {
+        let _ = sql"INSERT INTO release_sizes(game_slug, channel, version, raw_bytes, stored_bytes) VALUES($game_slug, $channel, $version, $raw_bytes, $stored_bytes) ON CONFLICT(game_slug, channel, version) DO UPDATE SET raw_bytes = excluded.raw_bytes, stored_bytes = excluded.stored_bytes".exec()?
+    } catch {
+        _ => fail api_err(500u16, "db_error", "failed to record release size")
+    }
 }
 
 /// Run/record automated build scan (binfmt + ClamAV/YARA hook) before a build can be promoted to public.

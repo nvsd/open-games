@@ -78,7 +78,10 @@ fn handle_list_games(req: http.Request) -> http.Response needs { sql.Db } {
         _ => return err_resp(api_err(500u16, "db_error", "failed to list games"))
     }
 
-    let filtered = Vec.new<GameRow>()
+    let os_want = query_param(req, "os") ?? ""
+    let price_want = query_param(req, "price") ?? ""
+    let tag_want = query_param(req, "tag") ?? ""
+    let filtered = Vec.new<GameListing>()
     for g in move rows {
         if only_drm_free && !g.drm_free { continue }
         match q_opt {
@@ -89,7 +92,8 @@ fn handle_list_games(req: http.Request) -> http.Response needs { sql.Db } {
             }
             .None => {}
         }
-        filtered.push(move g)
+        let listing = try { listing_of(g)? } catch { e => return err_resp(e) }
+        if listing_matches(listing, os_want, price_want, tag_want) { filtered.push(move listing) }
     }
     http.Response.json(200u16, filtered)
 }
@@ -129,7 +133,10 @@ fn handle_get_game(req: http.Request) -> http.Response needs { sql.Db } {
         _ => return err_resp(api_err(500u16, "db_error", "game lookup failed"))
     }
     match move found {
-        .Some(g) => http.Response.json(200u16, g),
+        .Some(g) => match try listing_of(g) {
+            .Ok(listing) => http.Response.json(200u16, listing),
+            .Err(e) => err_resp(e),
+        },
         .None => err_resp(api_err(404u16, "not_found", "game not found")),
     }
 }

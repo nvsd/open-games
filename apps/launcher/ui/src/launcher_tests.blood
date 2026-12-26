@@ -171,12 +171,13 @@ test "store browse, search, sort, filters and empty results" {
 }
 
 test "server catalog and entitlements decode and map" {
-    let games_json = r#"[{"id":1,"slug":"tidewrights","title":"Tidewrights","developer":"Low Tide","description":"Build boats.","drm_free":true,"price_cents":1499,"os_support":"windows, linux","discord_invite":"","publisher_mldsa_pub_hex":"0a0b","owner_user_id":2}]"#
+    let games_json = r#"[{"id":1,"slug":"tidewrights","title":"Tidewrights","developer":"Low Tide","description":"Build boats.","drm_free":true,"price_cents":1499,"os_support":"windows, linux","discord_invite":"","publisher_mldsa_pub_hex":"0a0b","owner_user_id":2,"tags":["Sim","Cozy"],"media":["https://img.example/c.jpg"],"latest_version":"","download_bytes":900000000,"installed_bytes":2100000000}]"#
     let games = decode_games(games_json)?
     assert games.len() == 1 && games[0].slug == "tidewrights" && games[0].price_cents == 1499
     assert games[0].drm_free && games[0].windows && games[0].linux && !games[0].macos
     // The publisher key is carried from the listing; the depot is asked for the channel's latest build.
     assert games[0].publisher_pk.len() == 2 && games[0].version == "latest"
+    assert games[0].tags == "Sim · Cozy" && games[0].size_mb == 2100 && games[0].download_mb == 900 && games[0].media.len() == 1
     let rel = latest_release(r#"[{"id":3,"game_slug":"tidewrights","channel":"main","version":"1.3.0","changelog":"","scan_status":"pending","scan_summary":"","binaries_json":"[]","published":false},{"id":2,"game_slug":"tidewrights","channel":"main","version":"1.2.0","changelog":"Fixes","scan_status":"clean","scan_summary":"","binaries_json":"[]","published":true}]"#)
     assert rel is .Some(r) && r.version == "1.2.0" && r.changelog == "Fixes"
     assert latest_release("[]") is .None
