@@ -20,8 +20,10 @@ fn print_usage() needs { std.sys.Stdio } {
     out_line("      Inspect a game build directory (size, FastCDC chunks, PE/ELF/Mach-O binaries).")
     out_line("")
     out_line("  og push <dir> (--store <path> | --remote <url> [--token <bearer>])")
-    out_line("          --game <slug> --version <ver> --key <priv.hex> [--channel main] [--drm --kem-pub <pub.hex>]")
+    out_line("          --game <slug> --version <ver> --key <priv.hex> [--channel main] [--drm --kem-pub <pub.hex> [--kem-key <priv.hex>]]")
     out_line("      Pack, deduplicate, PQ-sign, and publish a game build to a local or remote depot.")
+    out_line("      With --drm --remote and --kem-key, the build's key is also deposited with the server")
+    out_line("      so it can be wrapped for each buyer's device.")
     out_line("")
     out_line("  og install <target_dir> (--store <path> | --remote <url> [--token <bearer>])")
     out_line("             --game <slug> --pub-key <pub.hex> [--version latest] [--channel main] [--kem-key <priv.hex>]")
@@ -157,6 +159,48 @@ fn run_push_with_store(
     0u8
 }
 
+@derive(std.Json)
+struct DepositReq {
+    depot_key_hex: str
+    salt_hex: str
+}
+
+/// Recovers a licensed build's key from the envelope in its manifest (with the publisher's
+/// own X25519MLKEM768 secret key) and deposits it with the server, which wraps it for each
+/// buyer's device. Without this step no buyer can install the build.
+fn deposit_drm_key(remote_url: str, token: str, game: str, channel: str, version: str, kem_sk: [u8]) -> u8 needs { std.sys.Stdio, pqcrypto.Crypto, http.Client, depot.ChunkStore } {
+    let raw = try { depot.ChunkStore.get_manifest(game, channel, version)? } catch {
+        depot.StoreError { msg } => { err_line("error: could not read the manifest back: ${msg}"); return 1u8 }
+    }
+    let text = try { std.text.from_utf8_slice(raw.view_of())? } catch { _ => { err_line("error: manifest is not text"); return 1u8 } }
+    let signed = try { std.json.decode<depot.SignedManifest>(text)? } catch { _ => { err_line("error: manifest is not valid"); return 1u8 } }
+    let manifest = try { std.json.decode<depot.DepotManifest>(signed.manifest_json)? } catch { _ => { err_line("error: manifest body is not valid"); return 1u8 } }
+    let env = match manifest.drm_envelope {
+        .Some(e) => e,
+        .None => { err_line("error: manifest has no DRM envelope"); return 1u8 }
+    }
+    let ct = try { pqcrypto.hex_decode(env.kem_ciphertext_hex)? } catch { _ => { err_line("error: invalid KEM ciphertext in manifest"); return 1u8 } }
+    let ss = try { pqcrypto.Crypto.hybrid_kem_decap(kem_sk, ct.view_of())? } catch {
+        _ => { err_line("error: --kem-key does not match the --kem-pub this build was sealed for"); return 1u8 }
+    }
+    let key = try { pqcrypto.Crypto.sha256(ss.view_of())? } catch { _ => { err_line("error: key derivation failed"); return 1u8 } }
+    let base = if remote_url.ends_with("/") { remote_url[0u64..(remote_url.len() - 1u64)].clone() } else { remote_url.clone() }
+    let body = std.json.encode(DepositReq { depot_key_hex: pqcrypto.hex_encode(key.view_of()), salt_hex: env.salt_hex.clone() })
+    let req0 = try {
+        http.ClientRequest.put("${base}/api/depot/${game}/${channel}/${version}/drm-key").with_bytes_body(std.bytes.of_str(body)).with_header("content-type", "application/json")?
+    } catch { _ => { err_line("error: could not build the deposit request"); return 1u8 } }
+    let req = if token.is_empty() { move req0 } else {
+        try { req0.with_bearer(token)? } catch { _ => { err_line("error: invalid bearer token"); return 1u8 } }
+    }
+    let resp = try { http.Client.execute(req)? } catch { _ => { err_line("error: key deposit could not reach the server"); return 1u8 } }
+    if !resp.is_ok() {
+        err_line("error: the server refused the key deposit (${resp.status})")
+        return 1u8
+    }
+    out_line("  DRM key:   deposited with the server for per-buyer grants")
+    0u8
+}
+
 fn cmd_push(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, pqcrypto.Crypto, http.Client } {
     if args.len() < 2u64 {
         err_line("error: usage: og push <dir> (--store <path> | --remote <url>) --game <slug> --version <ver> --key <priv.hex>")
@@ -221,8 +265,25 @@ fn cmd_push(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, pqcrypto.Crypt
 
     match remote_opt {
         .Some(remote_url) => {
+            let kem_sk_opt: Option<Vec<u8>> = match find_flag(args, "--kem-key") {
+                .Some(path) => {
+                    let k = try { read_hex_key(path)? } catch {
+                        depot.DepotError { msg } => { err_line("error: ${msg}"); return 1u8 }
+                    }
+                    .Some(move k)
+                }
+                .None => .None,
+            }
             provide { depot_http.HttpStore(remote_url, token) } {
-                run_push_with_store(src_dir, spec, sk.view_of(), kem_view, is_drm)
+                let rc = run_push_with_store(src_dir, spec, sk.view_of(), kem_view, is_drm)
+                if rc != 0u8 || !is_drm { return rc }
+                match kem_sk_opt {
+                    .Some(kem_sk) => deposit_drm_key(remote_url, token, game, channel, version, kem_sk.view_of()),
+                    .None => {
+                        out_line("  DRM key:   not deposited. Run the push again with --kem-key <drm.x25519mlkem768.key> so buyers can install.")
+                        0u8
+                    }
+                }
             }
         }
         .None => {

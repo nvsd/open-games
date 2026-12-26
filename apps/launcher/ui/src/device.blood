@@ -1,0 +1,38 @@
+/// This device's X25519MLKEM768 keypair. The public half is registered with the signed-in
+/// account so the server can wrap a licensed build's key for this device alone; the secret
+/// half never leaves the device and is only handed to the engine to unwrap that key.
+namespace launcher
+
+priv fn device_dir(library: str) -> str { "${library}/.og/device" }
+
+priv fn read_hex(path: str, want: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => return .None }
+    let .Some(bytes) = og_engine.install.hex_decode(text.trim()) else { return .None }
+    if bytes.len() != want { return .None }
+    .Some(bytes)
+}
+
+/// Loads the device keypair kept under the library folder, creating it on first use.
+/// The folder is made owner-only where the system supports it. None when this machine
+/// cannot make such a key (OpenSSL older than 3.5) or the folder cannot be written; licensed
+/// builds are then refused by the engine, DRM-free builds are unaffected.
+pub fn device_keys(library: str) -> Option<og_engine.trust.DeviceKeys> needs { std.sys.Fs, og_engine.native.Ossl } {
+    let dir = device_dir(library)
+    let secret_path = "${dir}/x25519mlkem768.key"
+    let public_path = "${dir}/x25519mlkem768.pub"
+    if read_hex(secret_path, og_engine.trust.KEM_PRIV_LEN) is .Some(secret) {
+        if read_hex(public_path, og_engine.trust.KEM_PUB_LEN) is .Some(public) {
+            return .Some(og_engine.trust.DeviceKeys { public, secret })
+        }
+    }
+    let keys = try { og_engine.trust.device_keygen()? } catch { og_engine.trust.TrustError.NotVerified { .. } => return .None }
+    let saved = try {
+        std.sys.Fs.make_dir_all("${library}/.og")?
+        if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir, 448u32)? }
+        std.sys.Fs.write_atomic(public_path, og_engine.install.hex_encode(keys.public))?
+        std.sys.Fs.write_atomic(secret_path, og_engine.install.hex_encode(keys.secret))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !saved { return .None }
+    .Some(keys)
+}

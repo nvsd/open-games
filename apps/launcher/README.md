@@ -51,5 +51,13 @@ OG_LIVE_SERVER=https://localhost:8443 blood test -k "live server: register"
 It registers an account, loads the catalog, claims the game, downloads and installs the
 build, and verifies every chunk. Without `OG_LIVE_SERVER` the test does nothing.
 
-Not shown yet because the server does not keep them: tags, cover art and screenshots, and
-download and install sizes. DRM builds do not install yet.
+Listings carry the server's tags, cover art and screenshots, sizes and latest version.
+
+Licensed (DRM) builds install too. Before the first install after signing in, the launcher
+loads or creates this device's X25519MLKEM768 keypair in `<library>/.og/device/` (an
+owner-only folder; the secret key never leaves the device) and registers the public key
+with the account (`POST /api/auth/device-key`). The engine then asks the server for the
+build key wrapped for this device. The server keeps one device key per account, so
+signing in on a second device replaces the first. To prove that path, publish a free game
+with DRM on (`og push ... --drm --kem-pub <pub> --kem-key <key> --remote ...`) and run the
+live test with `OG_LIVE_DRM_GAME=<slug>` as well.

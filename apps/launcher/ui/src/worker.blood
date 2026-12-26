@@ -15,6 +15,22 @@ pub struct Sources {
     library: str = ""
     /// Session token for the server source. Never shown or logged.
     token: str = ""
+    /// This device's secret key once it is loaded, for licensed builds. Never shown or logged.
+    device_secret: Vec<u8> = []
+}
+
+/// Makes sure this device has a key and, for the server source, that the signed-in account
+/// knows its public half. Done once per sign-in, before the first install. Any failure leaves
+/// the secret empty: DRM-free builds still install and the engine refuses licensed ones.
+priv fn ensure_device(mut s: State) needs { std.sys.Fs, og_engine.native.Http, og_engine.native.Ossl } {
+    if s.src.device_secret.len() > 0 || s.src.library.len() == 0 { return }
+    let .Some(keys) = device_keys(s.src.library) else { return }
+    if s.src.depot.len() == 0 && s.eng.server.len() > 0 {
+        if s.src.token.len() == 0 { return }
+        let ok = try { register_device(s.eng.server, s.src.token, keys.public)?; true } catch { _ => false }
+        if !ok { return }
+    }
+    s.src.device_secret = keys.secret.clone()
 }
 
 priv fn source_of(s: State) -> Option<og_engine.install.Source> {
@@ -122,7 +138,8 @@ pub fn pump(mut s: State) -> bool needs { std.sys.Fs, std.sys.Clock, og_engine.n
             }
             let root = "${s.src.library}/${slug}"
             let data = "${s.src.library}/.og"
-            let job = try { og_engine.install.begin(src, slug, g.channel, g.version, g.publisher_pk, root, data, mut s.eng.q)? } catch {
+            ensure_device(mut s)
+            let job = try { og_engine.install.begin_on_device(src, slug, g.channel, g.version, g.publisher_pk, root, data, mut s.eng.q, s.src.device_secret)? } catch {
                 e => {
                     fail_game(mut s, slug, e)
                     return og_engine.queue.next_active(s.eng.q).is_some()
@@ -180,12 +197,15 @@ priv fn serve(mut s: State, ask: Ask, mut out: ui.Cmds<Msg>) needs { og_engine.n
                 }
             }
             s.src.token = move got
+            // The next install registers this device with the new account.
+            s.src.device_secret = []
             s.load_error = ""
             s.page = .Home
         }
         .LogOut => {
             if token.len() > 0 { log_out(base, token) }
             s.src.token = ""
+            s.src.device_secret = []
             s.eng.user = ""
             s.job = .None
             s.eng.q = og_engine.queue.new_queue()

@@ -505,3 +505,65 @@ test "live server: register, load the catalog, claim, and install a real build" 
         log_out(base, token)
     }
 }
+
+priv fn live_drm_begin(base: str, token: str, slug: str, pk: [u8], dir: str, secret: [u8], mut q: og_engine.queue.Queue) -> str needs { std.sys.Host, og_engine.native.Http, og_engine.native.Ossl } {
+    let src = og_engine.install.Source.Https { base: base.clone(), token: token.clone() }
+    let job = try { og_engine.install.begin_on_device(src, slug, "main", "latest", pk, "${dir}/game", "${dir}/data", mut q, secret)? } catch {
+        og_engine.install.InstallError.Fetch { why } => return "fetch: ${why}"
+        og_engine.install.InstallError.Untrusted { why } => return "untrusted: ${why}"
+        og_engine.install.InstallError.BadChunk { id } => return "bad chunk ${id}"
+        og_engine.install.InstallError.Disk { path } => return "disk ${path}"
+    }
+    loop {
+        let p = try { og_engine.install.step(mut job, mut q, false)? } catch { _ => return "step failed" }
+        if p == og_engine.install.Progress.Done { break }
+    }
+    "ok"
+}
+
+/// Runs only when `OG_LIVE_SERVER` is set (see the test above) and `OG_LIVE_DRM_GAME` names a
+/// free game with DRM on, a published licensed build, and its key deposited
+/// (`og push --drm --kem-pub ... --kem-key ... --remote ...`).
+test "live server: a licensed build installs only for an owner on a registered device" {
+    provide { std.sys.Host, og_engine.native.Http, og_engine.native.Ossl } {
+        let base = std.sys.Env.var("OG_LIVE_SERVER") ?? ""
+        let slug = std.sys.Env.var("OG_LIVE_DRM_GAME") ?? ""
+        if base.len() == 0 || slug.len() == 0 { return }
+        let stamp = std.sys.Clock.wall().ns / 1000000
+        let token = try { sign_in(base, true, "drm-${stamp}", "drm-${stamp}@example.com", "launcherpass1")? } catch { e => { assert e.text() == "registered"; "" } }
+        let s = State.new()
+        try { s.eng.load(base, token)? } catch { e => assert e.text() == "loaded" }
+        let .Some(i) = game_index(s.eng, slug) else { assert slug == "listed in the catalog"; return }
+        assert !s.eng.games[i].drm_free
+        let pk = s.eng.games[i].publisher_pk.clone()
+        let tmp = std.r#test.TempDir.with_prefix("og-live-drm")?
+        let dir = tmp.path()
+        let keys = device_keys("${dir}/library")
+        let again = device_keys("${dir}/library")
+        let secret: Vec<u8> = if keys is .Some(k) { k.secret.clone() } else { [] }
+        let public: Vec<u8> = if keys is .Some(k) { k.public.clone() } else { [] }
+        let same = if again is .Some(k) { k.secret == secret } else { false }
+
+        // Not an owner: the server will not serve the build at all.
+        let stranger = live_drm_begin(base, token, slug, pk, dir, secret, mut s.eng.q)
+        try { claim_free(mut s.eng, token, slug)? } catch { e => assert e.text() == "claimed" }
+        // Owner, but this device is not registered with the account yet: no license.
+        let unregistered = live_drm_begin(base, token, slug, pk, dir, secret, mut s.eng.q)
+        let registered = try { register_device(base, token, public)?; true } catch { _ => false }
+        // Owner without the device secret: refused before any chunk is fetched.
+        let keyless = live_drm_begin(base, token, slug, pk, dir, [], mut s.eng.q)
+        // Owner on the registered device: installs.
+        let owner = live_drm_begin(base, token, slug, pk, dir, secret, mut s.eng.q)
+        let installed = og_engine.install.installed("${dir}/data", slug)
+        let clean = if installed is .Some(m) { og_engine.install.verify("${dir}/game", m).is_empty() && m.files.len() > 0 && m.drm_salt_hex.len() > 0 } else { false }
+        tmp.close_quiet()
+        assert secret.len() == og_engine.trust.KEM_PRIV_LEN && same
+        assert stranger.starts_with("fetch: ")
+        assert unregistered.starts_with("fetch: ")
+        assert registered
+        assert keyless.starts_with("untrusted: ")
+        assert owner == "ok"
+        assert clean
+        log_out(base, token)
+    }
+}

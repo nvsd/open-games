@@ -41,6 +41,17 @@ pub fn manifest_url(base: str, slug: str, channel: str, version: str) -> str fai
     "${base}/api/depot/${slug}/${channel}/${version}/manifest"
 }
 
+/// GET /api/depot/{slug}/{channel}/{version}/drm-grant
+pub fn grant_url(base: str, slug: str, channel: str, version: str) -> str fails { ApiError } {
+    if !base_ok(base) {
+        fail ApiError.BadInput { what: "server must be https" }
+    }
+    if !og_engine.uri.slug_ok(slug) || !token_ok(channel) || !token_ok(version) {
+        fail ApiError.BadInput { what: "slug, channel or version" }
+    }
+    "${base}/api/depot/${slug}/${channel}/${version}/drm-grant"
+}
+
 /// GET /api/depot/chunks/{stored_id}
 pub fn chunk_url(base: str, stored_id: str) -> str fails { ApiError } {
     if !base_ok(base) {

@@ -87,12 +87,47 @@ pub fn open_chunk(key: [u8], nonce: [u8], aad: [u8], sealed: [u8]) -> Vec<u8> ne
     out
 }
 
-/// STAND-IN. The DrmEnvelope layout (how the content key is derived from the
-/// KEM secret and bound to the entitlement) is defined by depot.blood /
-/// pqcrypto.blood, which are not in this repository. Guessing it would be
-/// wrong, so this refuses. The primitives it needs are above.
-pub fn unwrap_drm_key(device_secret: [u8], envelope: [u8]) -> Vec<u8> fails { TrustError } {
-    fail TrustError.NotVerified { why: "DrmEnvelope format is not defined in this repository; refusing" }
+/// SHA-256 digest, 32 bytes.
+pub fn sha256(data: [u8]) -> Vec<u8> needs { og_engine.native.Ossl } fails { TrustError } {
+    let d = std.Vec.zeroed_u8(32u64)
+    if og_engine.native.Ossl.sha256(data, mut d) != 1 {
+        fail TrustError.NotVerified { why: "SHA-256 unavailable" }
+    }
+    d
+}
+
+/// The key a build's chunks are sealed under, from the envelope inside its signed
+/// manifest (pkg/depot `DrmEnvelope`): SHA-256 of the X25519MLKEM768 shared secret.
+/// Only the holder of the key the build was pushed for can do this.
+pub fn unwrap_envelope_key(device_secret: [u8], kem_ciphertext: [u8]) -> Vec<u8> needs { og_engine.native.Ossl } fails { TrustError } {
+    let ss = kem_decapsulate(device_secret, kem_ciphertext)?
+    sha256(ss)?
+}
+
+/// The key a build's chunks are sealed under, from the server's per-buyer grant
+/// (`GET /api/depot/{slug}/{channel}/{version}/drm-grant`): the shared secret is
+/// hashed to a wrapping key, which opens the 32-byte depot key. The grant is bound
+/// to the game and version it was issued for.
+pub fn unwrap_grant_key(device_secret: [u8], kem_ciphertext: [u8], wrap_nonce: [u8], wrapped_key: [u8], slug: str, version: str) -> Vec<u8> needs { og_engine.native.Ossl } fails { TrustError } {
+    let ss = kem_decapsulate(device_secret, kem_ciphertext)?
+    let wrap_key = sha256(ss)?
+    let key = open_chunk(wrap_key, wrap_nonce, "og-drm-grant-v1:${slug}:${version}", wrapped_key)?
+    if key.len() != 32u64 {
+        fail TrustError.NotVerified { why: "license key has the wrong size" }
+    }
+    key
+}
+
+/// Opens one sealed chunk of a licensed build (pkg/depot `decode_chunk_payload`): the
+/// nonce is the first 12 bytes of SHA-256("og-nonce-v1:" + salt + plain hash) and the
+/// chunk is bound to its plain hash.
+pub fn open_depot_chunk(key: [u8], salt: [u8], plain_sha256: str, sealed: [u8]) -> Vec<u8> needs { og_engine.native.Ossl } fails { TrustError } {
+    let buf = std.bytes.Bytes.with_capacity(salt.len() + plain_sha256.len() + 16u64)
+    buf.push_str("og-nonce-v1:")
+    buf.push_bytes(salt)
+    buf.push_str(plain_sha256)
+    let digest = sha256(buf)?
+    open_chunk(key, digest[0u64..12u64], "og-depot-v1:${plain_sha256}", sealed)?
 }
 
 /// SHA-256 of a chunk, lowercase hex.

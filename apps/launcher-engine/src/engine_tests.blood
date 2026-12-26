@@ -114,8 +114,10 @@ test "trust rejects junk keys and signatures" {
         let pk = std.Vec.zeroed_u8(1952u64)
         let sig = std.Vec.zeroed_u8(3309u64)
         assert refused_sig(pk, k, sig)
-        let opened = try { og_engine.trust.unwrap_drm_key(k, k)?; true } catch { og_engine.trust.TrustError.NotVerified { .. } => false }
+        let opened = try { og_engine.trust.unwrap_envelope_key(k, k)?; true } catch { og_engine.trust.TrustError.NotVerified { .. } => false }
         assert !opened
+        let granted = try { og_engine.trust.unwrap_grant_key(k, k, k, k, "kiln", "1.0.0")?; true } catch { og_engine.trust.TrustError.NotVerified { .. } => false }
+        assert !granted
     }
 }
 
@@ -871,6 +873,80 @@ test "install a build pushed by the og tool: real manifest, key and compressed c
         let tmp = std.r#test.TempDir.with_prefix("og-depot")?
         let dir = tmp.path()
         let ok = try { og_depot_body(dir)? } catch { _ => false }
+        tmp.close_quiet()
+        assert ok
+    }
+}
+
+priv fn drm_install(depot: str, pk: [u8], root: str, data: str, device_secret: [u8]) -> str needs { std.sys.Host, og_engine.native.Http, og_engine.native.Ossl } {
+    let q = og_engine.queue.new_queue()
+    let src = og_engine.install.Source.LocalDir { dir: depot.clone() }
+    let job = try { og_engine.install.begin_on_device(src, "kiln", "main", "2.0.0", pk, root, data, mut q, device_secret)? } catch {
+        og_engine.install.InstallError.Fetch { .. } => return "fetch"
+        og_engine.install.InstallError.Untrusted { .. } => return "untrusted"
+        og_engine.install.InstallError.BadChunk { .. } => return "badchunk"
+        og_engine.install.InstallError.Disk { .. } => return "disk"
+    }
+    loop {
+        let p = try { og_engine.install.step(mut job, mut q, false)? } catch {
+            og_engine.install.InstallError.BadChunk { .. } => return "badchunk"
+            _ => return "failed"
+        }
+        if p == og_engine.install.Progress.Done { break }
+    }
+    "ok"
+}
+
+priv fn drm_depot_body(tmp: str) -> bool needs { std.sys.Host, og_engine.native.Http, og_engine.native.Ossl } fails { std.sys.IoError, std.Malformed } {
+    let depot = "${tmp}/depot"
+    let root = "${tmp}/games/kiln"
+    let data = "${tmp}/data"
+    let game_id = og_engine.fixture.DRM_FIXTURE_GAME_ID
+    let level_id = og_engine.fixture.DRM_FIXTURE_LEVEL_ID
+    std.sys.Fs.make_dir_all("${depot}/manifests/kiln/main")?
+    std.sys.Fs.make_dir_all("${depot}/objects/${game_id[0u64..2u64]}")?
+    std.sys.Fs.make_dir_all("${depot}/objects/${level_id[0u64..2u64]}")?
+    std.sys.Fs.write("${depot}/manifests/kiln/main/2.0.0.json", std.bytes.of_str(og_engine.fixture.DRM_FIXTURE_MANIFEST))?
+    std.sys.Fs.write("${depot}/objects/${game_id[0u64..2u64]}/${game_id}", og_engine.install.hex_decode(og_engine.fixture.DRM_FIXTURE_GAME_HEX) ?? [])?
+    std.sys.Fs.write("${depot}/objects/${level_id[0u64..2u64]}/${level_id}", og_engine.install.hex_decode(og_engine.fixture.DRM_FIXTURE_LEVEL_HEX) ?? [])?
+    let pk = og_engine.install.hex_decode(og_engine.fixture.DRM_FIXTURE_PK_HEX) ?? []
+    let secret = og_engine.install.hex_decode(og_engine.fixture.DRM_FIXTURE_DEVICE_SECRET_HEX) ?? []
+    assert secret.len() == og_engine.trust.KEM_PRIV_LEN
+    if !og_engine.trust.pq_ready() {
+        assert drm_install(depot, pk, root, data, secret) == "untrusted"
+        return true
+    }
+    // Without a device key the licensed build is refused and nothing is written.
+    assert drm_install(depot, pk, root, data, []) == "untrusted"
+    // A different device cannot unwrap the key, so every sealed chunk fails.
+    let other = try { og_engine.trust.device_keygen()? } catch { _ => return false }
+    assert drm_install(depot, pk, root, data, other.secret) == "badchunk"
+    assert !(std.sys.Fs.exists("${root}/bin/game")?)
+
+    // The device the build was sealed for installs it.
+    assert drm_install(depot, pk, root, data, secret) == "ok"
+    assert std.sys.Fs.read_text("${root}/bin/game")? == "#!/bin/sh\necho kiln\n"
+    let level = std.sys.Fs.read_text("${root}/data/level.txt")?
+    assert level.len() == 3004u64 && level.ends_with("clay end\n")
+    let .Some(inst) = og_engine.install.installed(data, "kiln") else { return false }
+    assert inst.drm_salt_hex.len() == 32u64
+
+    // Repair needs the key too.
+    og_engine.store.write_chunk(root, "data/level.txt", 0u64, std.bytes.of_str("?????"), false)?
+    let src = og_engine.install.Source.LocalDir { dir: depot.clone() }
+    let no_key = try { og_engine.install.repair(src, root, inst, 0u64)?; true } catch { _ => false }
+    assert !no_key
+    let fixed = try { og_engine.install.repair_on_device(src, root, inst, 0u64, secret)? } catch { _ => 99u64 }
+    assert fixed == 1u64
+    assert og_engine.install.verify(root, inst).is_empty()
+    true
+}
+
+test "install a licensed build pushed by the og tool: sealed chunks open only for the right device" {
+    provide { std.sys.Host, og_engine.native.Http, og_engine.native.Ossl } {
+        let tmp = std.r#test.TempDir.with_prefix("og-drm")?
+        let dir = tmp.path()
+        let ok = try { drm_depot_body(dir)? } catch { _ => false }
         tmp.close_quiet()
         assert ok
     }

@@ -40,6 +40,10 @@ pub struct Manifest {
     pub channel: str
     pub version: str
     pub files: Vec<FileEntry>
+    /// Set for a licensed (PlatformLicense) build, whose chunks are AES-256-GCM sealed.
+    /// Both come from the signed manifest; neither is secret. Empty for a DRM-free build.
+    pub drm_salt_hex: str = ""
+    pub drm_kem_ct_hex: str = ""
 }
 
 /// Where a chunk already on disk can be copied from.
