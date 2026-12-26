@@ -382,8 +382,42 @@ fn cmd_verify(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, pqcrypto.Cry
     }
 }
 
+/// True when `--remote` names a server on this machine over plain http, such as a local
+/// `og-server`. Only then may the client use http and a loopback address; any other
+/// remote keeps the default, which is https to public hosts.
+pub fn is_loopback_http(url: str) -> bool {
+    for prefix in ["http://127.0.0.1", "http://localhost", "http://[::1]"] {
+        if url.starts_with(prefix) {
+            let rest = url[prefix.len()..url.len()]
+            if rest.is_empty() || rest.starts_with(":") || rest.starts_with("/") { return true }
+        }
+    }
+    false
+}
+
+fn fetch_config_for(args: [str]) -> http.ClientFetchConfig {
+    match find_flag(args, "--remote") {
+        .Some(url) => if is_loopback_http(url) { http.ClientFetchConfig { allow_http: true, allow_private_ips: true } } else { http.ClientFetchConfig.default() },
+        .None => http.ClientFetchConfig.default(),
+    }
+}
+
+test "plain http is allowed only for a loopback remote" {
+    assert is_loopback_http("http://127.0.0.1:8080")
+    assert is_loopback_http("http://localhost:8080/")
+    assert is_loopback_http("http://localhost")
+    assert !is_loopback_http("http://127.0.0.1.example.com")
+    assert !is_loopback_http("http://localhost.example.com:8080")
+    assert !is_loopback_http("http://games.example")
+    assert !is_loopback_http("https://127.0.0.1:8443")
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()), pqcrypto.Native, pqcrypto.OpenSsl } {
+    let fetch = provide { std.sys.Host } {
+        let early = std.os.args()
+        fetch_config_for(early.view_of())
+    }
+    provide { std.sys.Host, http.DnsLookup, http.ClientFetch(fetch), pqcrypto.Native, pqcrypto.OpenSsl } {
         let args = std.os.args()
         if args.len() == 0u64 {
             print_usage()

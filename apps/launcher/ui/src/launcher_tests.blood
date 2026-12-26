@@ -171,16 +171,21 @@ test "store browse, search, sort, filters and empty results" {
 }
 
 test "server catalog and entitlements decode and map" {
-    let games_json = r#"[{"slug":"tidewrights","title":"Tidewrights","developer":"Low Tide","description":"Build boats.","tags":["Sim","Cozy"],"os":["windows","linux"],"drm_mode":"DrmFree","price_cents":1499,"pwyw":false,"download_bytes":900000000,"installed_bytes":2100000000,"latest_version":"1.2.0","discord_invite":"","media":[],"art_from":"","art_to":"","owner_id":2,"publisher_key":"","support_webhook":"","checkout_url_template":"","webhook_secret_set":false,"discord_server_id":"","discord_owner_role_id":"","discord_release_webhook":""}]"#
+    let games_json = r#"[{"id":1,"slug":"tidewrights","title":"Tidewrights","developer":"Low Tide","description":"Build boats.","drm_free":true,"price_cents":1499,"os_support":"windows, linux","discord_invite":"","publisher_mldsa_pub_hex":"0a0b","owner_user_id":2}]"#
     let games = decode_games(games_json)?
-    assert games.len() == 1 && games[0].slug == "tidewrights" && games[0].tags == "Sim · Cozy"
-    assert games[0].drm_free && games[0].linux && !games[0].macos && games[0].size_mb == 2100
+    assert games.len() == 1 && games[0].slug == "tidewrights" && games[0].price_cents == 1499
+    assert games[0].drm_free && games[0].windows && games[0].linux && !games[0].macos
+    // The publisher key is carried from the listing; the depot is asked for the channel's latest build.
+    assert games[0].publisher_pk.len() == 2 && games[0].version == "latest"
+    let rel = latest_release(r#"[{"id":3,"game_slug":"tidewrights","channel":"main","version":"1.3.0","changelog":"","scan_status":"pending","scan_summary":"","binaries_json":"[]","published":false},{"id":2,"game_slug":"tidewrights","channel":"main","version":"1.2.0","changelog":"Fixes","scan_status":"clean","scan_summary":"","binaries_json":"[]","published":true}]"#)
+    assert rel is .Some(r) && r.version == "1.2.0" && r.changelog == "Fixes"
+    assert latest_release("[]") is .None
     assert !games[0].owned && games[0].state is .NotInstalled
-    let ents = decode_entitlements(r#"[{"slug":"tidewrights","title":"Tidewrights","developer":"Low Tide","status":"active","drm_mode":"DrmFree","latest_version":"1.2.0","ticket":""}]"#)?
+    let ents = decode_entitlements(r#"[{"id":1,"game_slug":"tidewrights","user_id":4,"rail":"free","external_ref":"","active":true,"issued_at":1,"ticket_json":"{}","ticket_sig_hex":"aa"}]"#)?
     mark_owned(mut games, ents)
     assert games[0].owned
     // A revoked or pending entitlement never makes a game owned.
-    let off = decode_entitlements(r#"[{"slug":"tidewrights","title":"Tidewrights","developer":"Low Tide","status":"revoked","drm_mode":"DrmFree","latest_version":"1.2.0","ticket":""}]"#)?
+    let off = decode_entitlements(r#"[{"id":1,"game_slug":"tidewrights","user_id":4,"rail":"free","external_ref":"","active":false,"issued_at":1,"ticket_json":"{}","ticket_sig_hex":"aa"}]"#)?
     mark_owned(mut games, off)
     assert !games[0].owned
     assert (try { decode_games("not json")?.len() } catch { _ => 99 }) == 99
@@ -343,8 +348,12 @@ test "account answers: refusals, intents and checkout addresses" {
     assert refusal_text(401, r#"{"message":"Wrong email or password."}"#) == "Wrong email or password."
     assert refusal_text(401, "<html>") == "Sign in to continue."
     assert refusal_text(500, "") == "The Open Games server refused the request (500)."
-    let it = decode_intent(r#"{"id":"int_42","slug":"saltwind","status":"pending","checkout_url":"https://pay.example/c/42"}"#)?
+    let it = decode_intent(r#"{"id":"int_42","game_slug":"saltwind","user_id":4,"provider":"external","checkout_url":"https://pay.example/c/42","status":"pending","external_ref":""}"#)?
     assert it.status == "pending" && id_ok(it.id) && checkout_url_ok(it.checkout_url)
+    // The server's own status words map onto the launcher's.
+    assert decode_intent(r#"{"id":"a","game_slug":"s","checkout_url":"https://p.example","status":"completed"}"#)?.status == "active"
+    assert decode_intent(r#"{"id":"a","game_slug":"s","checkout_url":"https://p.example","status":"refunded"}"#)?.status == "failed"
+    assert refusal_text(404, r#"{"code":"invalid_key","message":"redeem key not found"}"#) == "redeem key not found"
     // Only https checkout pages are opened, and intent ids cannot carry path tricks.
     assert !checkout_url_ok("http://pay.example/c/42") && !checkout_url_ok("file:///etc/passwd") && !checkout_url_ok("javascript:alert(1)")
     assert !id_ok("../auth/me") && !id_ok("a b") && !id_ok("")
@@ -457,5 +466,41 @@ test "art: the sample catalog names a cover and three screenshots per game, all 
         assert g.media.len() == 4
         for m in g.media { assert m.starts_with("https://") }
         assert g.art_plain.is_none() && art_wide_of(g, 0).is_none()
+    }
+}
+
+/// Runs only when `OG_LIVE_SERVER` names a running Open Games server over https (for a
+/// local `apps/server`, put a TLS proxy in front). The server must list a free, DRM-free
+/// game with slug `OG_LIVE_GAME` (default `kiln`) that has a published build.
+test "live server: register, load the catalog, claim, and install a real build" {
+    provide { std.sys.Host, og_engine.native.Http, og_engine.native.Ossl } {
+        let base = std.sys.Env.var("OG_LIVE_SERVER") ?? ""
+        if base.len() == 0 { return }
+        let slug = std.sys.Env.var("OG_LIVE_GAME") ?? "kiln"
+        let stamp = std.sys.Clock.wall().ns / 1000000
+        let token = try { sign_in(base, true, "live-${stamp}", "live-${stamp}@example.com", "launcherpass1")? } catch { e => { assert e.text() == "registered"; "" } }
+        let s = State.new()
+        try { s.eng.load(base, token)? } catch { e => assert e.text() == "loaded" }
+        assert s.eng.server == base && s.eng.user == "live-${stamp}"
+        let .Some(i) = game_index(s.eng, slug) else { assert slug == "listed in the catalog"; return }
+        assert !s.eng.games[i].owned && s.eng.games[i].publisher_pk.len() > 0
+        try { claim_free(mut s.eng, token, slug)? } catch { e => assert e.text() == "claimed" }
+        assert s.eng.games[i].owned
+
+        let tmp = std.r#test.TempDir.with_prefix("og-live")?
+        let dir = tmp.path()
+        let src = og_engine.install.Source.Https { base: base.clone(), token: token.clone() }
+        let got = try { og_engine.install.run(src, slug, "main", s.eng.games[i].version, s.eng.games[i].publisher_pk, "${dir}/game", "${dir}/data", mut s.eng.q)?.version } catch {
+            og_engine.install.InstallError.Fetch { why } => "fetch: ${why}"
+            og_engine.install.InstallError.Untrusted { why } => "untrusted: ${why}"
+            og_engine.install.InstallError.BadChunk { id } => "bad chunk ${id}"
+            og_engine.install.InstallError.Disk { path } => "disk ${path}"
+        }
+        let installed = og_engine.install.installed("${dir}/data", slug)
+        let clean = if installed is .Some(m) { og_engine.install.verify("${dir}/game", m).is_empty() && m.files.len() > 0 } else { false }
+        tmp.close_quiet()
+        assert got.len() > 0 && !got.contains(": ") && !got.starts_with("bad chunk") && !got.starts_with("disk")
+        assert clean
+        log_out(base, token)
     }
 }

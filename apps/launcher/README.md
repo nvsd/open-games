@@ -31,3 +31,25 @@ Trying a real install without a server: `launcher --make-sample-depot DIR` write
 A game's listing names its images by https address: the cover first, then screenshots. On start the launcher downloads the cover and up to three screenshots per game over the engine's HTTPS transport, keeps them in a cache folder (`OG_ART_DIR`, default the per-user cache folder (`~/Library/Caches/OpenGames/art` on macOS)), and draws them in place of the gradient covers and tiles. A game with no usable image keeps its gradient. The first start with an empty cache opens an empty window for a few seconds while the images arrive.
 
 The sample catalog lists real games and points at their art on the publisher's public store CDN so the screens can be judged with real art. Nothing is copied into this repository, and the sample must be replaced before any public release.
+
+## Against the real server (`apps/server`)
+`og-launcher --server https://games.example` loads the catalog from the server instead of
+the sample one. Sign in, register, claim, redeem, checkout and the library use the server's
+own shapes (`ui/src/catalog.blood`, `ui/src/account.blood`), and installs verify each build
+against the publisher key on the listing. The launcher only talks HTTPS, and `apps/server`
+speaks plain HTTP, so a local server needs a TLS proxy in front whose certificate the
+machine trusts.
+
+To prove the whole path against a running server, publish a free DRM-free game with slug
+`kiln` (`og push <dir> --remote http://127.0.0.1:8080 --token <token> --game kiln ...`, then
+mark its scan clean and publish it) and run:
+
+```sh
+OG_LIVE_SERVER=https://localhost:8443 blood test -k "live server: register"
+```
+
+It registers an account, loads the catalog, claims the game, downloads and installs the
+build, and verifies every chunk. Without `OG_LIVE_SERVER` the test does nothing.
+
+Not shown yet because the server does not keep them: tags, cover art and screenshots, and
+download and install sizes. DRM builds do not install yet.
