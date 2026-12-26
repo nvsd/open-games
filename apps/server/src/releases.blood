@@ -80,6 +80,24 @@ pub fn record_uploaded_release(
     }
 }
 
+/// Decides who is recording a scan result. The scanning service presents `OG_SCANNER_TOKEN`
+/// and is returned as 0. A game's owner is accepted only when `OG_OWNER_MAY_SCAN=1`, so on a
+/// normal server a developer cannot mark their own build clean.
+pub fn scan_caller(bearer: Option<str>) -> i64 needs { sql.Db, std.sys.Clock, pqcrypto.Crypto, AppConfig } fails { ApiErr } {
+    let cfg = AppConfig.scan_config()
+    let presented = bearer ?? ""
+    if is_configured_secret(cfg.scanner_token) && cfg.scanner_token.len() >= 16u64 && !presented.is_empty() {
+        let a = std.bytes.of_str(presented)
+        let b = std.bytes.of_str(cfg.scanner_token)
+        if pqcrypto.Crypto.ct_eq(a.view_of(), b.view_of()) { return 0i64 }
+    }
+    let user = require_user(bearer)?
+    if !cfg.owner_may_scan {
+        fail api_err(403u16, "scanner_required", "scan results are recorded by the scanning service, not by the developer")
+    }
+    user.id
+}
+
 /// Run/record automated build scan (binfmt + ClamAV/YARA hook) before a build can be promoted to public.
 pub fn scan_release(
     owner_id: i64,
@@ -98,7 +116,8 @@ pub fn scan_release(
         .Some(x) => x,
         .None => fail api_err(404u16, "not_found", "game not found"),
     }
-    if g.owner_user_id != owner_id {
+    // owner_id 0 is the scanning service, which may report on any game.
+    if owner_id != 0i64 && g.owner_user_id != owner_id {
         fail api_err(403u16, "forbidden", "only game owner can scan releases")
     }
 

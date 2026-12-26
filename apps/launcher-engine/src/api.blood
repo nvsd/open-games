@@ -42,14 +42,22 @@ pub fn manifest_url(base: str, slug: str, channel: str, version: str) -> str fai
 }
 
 /// GET /api/depot/{slug}/{channel}/{version}/drm-grant
-pub fn grant_url(base: str, slug: str, channel: str, version: str) -> str fails { ApiError } {
+/// `device` is the fingerprint of this device's registered key (SHA-256 of the public key,
+/// hex); empty asks for the account's most recently registered device.
+pub fn grant_url(base: str, slug: str, channel: str, version: str, device: str) -> str fails { ApiError } {
     if !base_ok(base) {
         fail ApiError.BadInput { what: "server must be https" }
     }
     if !og_engine.uri.slug_ok(slug) || !token_ok(channel) || !token_ok(version) {
         fail ApiError.BadInput { what: "slug, channel or version" }
     }
-    "${base}/api/depot/${slug}/${channel}/${version}/drm-grant"
+    if device.is_empty() {
+        return "${base}/api/depot/${slug}/${channel}/${version}/drm-grant"
+    }
+    if !token_ok(device) {
+        fail ApiError.BadInput { what: "device id" }
+    }
+    "${base}/api/depot/${slug}/${channel}/${version}/drm-grant?device=${device}"
 }
 
 /// GET /api/depot/chunks/{stored_id}

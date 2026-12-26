@@ -205,9 +205,11 @@ pub fn batches_table(slug: str, batches: Vec<KeyBatch>, extras: Vec<BatchExtra>)
         let st: str = batch_status(b)
         let state: str = if st == "revoked" { badge("revoked", "Revoked") } else if st == "exhausted" { badge("queued", "All used") } else { badge("active", "Active") }
         let revoke: str = if st == "active" { "<a class='btn btn--sm' href='${here}?dialog=revoke&amp;id=${b.id}'>Revoke</a>" } else { "<span class='btn btn--sm og-dim' aria-disabled='true'>Revoke</span>" }
+        // A server that shows keys once has nothing to export afterwards.
+        let export: str = if b.exportable { "<a class='btn btn--sm' href='${here}?dialog=export&amp;id=${b.id}'><span class='i i-download' aria-hidden='true'></span>Export</a>" } else { "" }
         s.push("<tr><td><div class='dp-strong'>${esc(batch_label(b, extras))}</div><div class='mono muted dp-sm'>b_${b.id}</div></td><td class='mono dp-nowrap'>${esc(b.created)}</td><td class='num'>${dp_num(b.count)}</td>")
         s.push("<td><div class='dp-bar'><div class='progress'><span style='width:${dp_pct(b.redeemed, b.count)}%'></span></div><span class='mono dp-nowrap dp-sm'>${dp_num(b.redeemed)} / ${dp_num(b.count)}</span></div></td><td>${state}</td>")
-        s.push("<td class='dp-right'><a class='btn btn--sm' href='${here}?batch=${b.id}'>View</a> <a class='btn btn--sm' href='${here}?dialog=export&amp;id=${b.id}'><span class='i i-download' aria-hidden='true'></span>Export</a> ${revoke}</td></tr>")
+        s.push("<td class='dp-right'><a class='btn btn--sm' href='${here}?batch=${b.id}'>View</a> ${export} ${revoke}</td></tr>")
     }
     s.push("</tbody></table></div></div>")
     s
@@ -289,7 +291,7 @@ pub fn dev_keys_page(ctx: Ctx, req: http.Request, slug: str) -> http.Response ne
                 }
                 t.push("</tbody></table></div></div>")
                 let more: str = if b.count > rows.len() { "First ${rows.len()} of ${dp_num(b.count)} keys. " } else { "" }
-                inner = dp_tray("Keys", "violet", "<span class='mono muted dp-sm'>${dp_num(b.redeemed)} / ${dp_num(b.count)} redeemed</span>", t, "<div class='tray__foot'><span class='t-small muted'>${more}Unused keys stay masked here. Export to see them in full.</span></div>")
+                inner = dp_tray("Keys", "violet", "<span class='mono muted dp-sm'>${dp_num(b.redeemed)} / ${dp_num(b.count)} redeemed</span>", t, "<div class='tray__foot'><span class='t-small muted'>${more}Unused keys stay masked here.</span></div>")
             } catch {
                 ApiError { status, message } => { inner = not_reported("The key list", api_err(status, message)) }
             }
@@ -332,7 +334,41 @@ pub fn dev_keys_create_action(ctx: Ctx, req: http.Request, slug: str) -> http.Re
         // A label is a convenience: the batch exists even when the API cannot store one.
         DevApi.label_batch(ctx.token, slug, batch.id, label, expires) catch { ApiError { .. } => {} }
     }
+    if batch.keys.len() > 0 {
+        return keys_once_page(ctx, req, slug, batch)
+    }
     redirect_note(here, "ok", "Batch generated with ${batch.count} keys. Export it to hand out keys.")
+}
+
+/// Only characters of the key alphabet, so a spreadsheet cannot read a cell as a formula and
+/// nothing from the API reaches the page as markup.
+priv fn clean_key(k: str) -> str {
+    let clean: str = ""
+    for i in 0..k.len() {
+        let b: u8 = k.byte(i)
+        let ok: bool = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-'
+        if ok { clean.push(k[i..i + 1]) }
+    }
+    clean
+}
+
+/// The answer to generating a batch on a server that shows keys once: the new keys, in full,
+/// this one time. The site does not keep them and the page is not cached, so leaving it is
+/// final. A lost batch is revoked and generated again.
+priv fn keys_once_page(ctx: Ctx, req: http.Request, slug: str, batch: KeyBatch) -> http.Response needs { Backend, DevApi } {
+    let here: str = "/dev/g/${enc(slug)}/keys"
+    let p: DevPage = dev_load(ctx, slug) catch {
+        ApiError { status, message } => return error_page(ctx, status, message)
+    }
+    let list: str = ""
+    for k in batch.keys {
+        list.push(clean_key(k))
+        list.push("\n")
+    }
+    let body: str = "<p><strong>Copy these <span class='mono'>${dp_num(batch.keys.len())}</span> keys now.</strong> This is the only time they are shown: the server keeps no readable copy. If you lose them, revoke the batch and generate a new one. Anyone with a key can redeem it, so treat the list like cash.</p><pre class='dp-pre dp-pre--keys'>${esc(list)}</pre>"
+    let overlay: str = dp_dialog("Batch b_${batch.id} generated", art_style(p.g), body, here, "", "", "<a class='btn btn--primary btn--xl' href='${here}'>I have saved them</a>")
+    dev_frame(ctx, req, p, "/keys", "Redeem keys", "Single-use keys that grant this game at <span class='mono'>/redeem</span>.", "", "", overlay)
+        .with_header("Cache-Control", "no-store")
 }
 
 pub fn dev_keys_revoke_action(ctx: Ctx, req: http.Request, slug: str) -> http.Response needs { Backend, DevApi } {
@@ -356,14 +392,7 @@ pub fn dev_keys_export(ctx: Ctx, req: http.Request, slug: str) -> http.Response 
     }
     let csv: str = "key\r\n"
     for k in keys {
-        // Keys are generated by the server; anything outside the key alphabet is dropped so a
-        // spreadsheet cannot read a cell as a formula.
-        let clean: str = ""
-        for i in 0..k.len() {
-            let b: u8 = k.byte(i)
-            let ok: bool = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-'
-            if ok { clean.push(k[i..i + 1]) }
-        }
+        let clean: str = clean_key(k)
         csv.push(clean)
         csv.push("\r\n")
     }

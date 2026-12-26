@@ -103,6 +103,7 @@
 .dp-steps{display:flex;flex-direction:column;gap:8px}
 .dp-step{display:flex;gap:12px;align-items:center}
 .dp-note{padding:10px 12px;border:1px solid var(--border);border-radius:10px;background:var(--bg-tray);margin-top:6px}
+.dp-pre--keys{max-height:320px;user-select:all;margin-top:12px}
 .dp-preview{display:flex;gap:12px}
 
 /* overlays */

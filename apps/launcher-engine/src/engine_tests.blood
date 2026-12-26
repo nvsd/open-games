@@ -881,7 +881,7 @@ test "install a build pushed by the og tool: real manifest, key and compressed c
 priv fn drm_install(depot: str, pk: [u8], root: str, data: str, device_secret: [u8]) -> str needs { std.sys.Host, og_engine.native.Http, og_engine.native.Ossl } {
     let q = og_engine.queue.new_queue()
     let src = og_engine.install.Source.LocalDir { dir: depot.clone() }
-    let job = try { og_engine.install.begin_on_device(src, "kiln", "main", "2.0.0", pk, root, data, mut q, device_secret)? } catch {
+    let job = try { og_engine.install.begin_on_device(src, "kiln", "main", "2.0.0", pk, root, data, mut q, device_secret, "")? } catch {
         og_engine.install.InstallError.Fetch { .. } => return "fetch"
         og_engine.install.InstallError.Untrusted { .. } => return "untrusted"
         og_engine.install.InstallError.BadChunk { .. } => return "badchunk"
@@ -936,7 +936,7 @@ priv fn drm_depot_body(tmp: str) -> bool needs { std.sys.Host, og_engine.native.
     let src = og_engine.install.Source.LocalDir { dir: depot.clone() }
     let no_key = try { og_engine.install.repair(src, root, inst, 0u64)?; true } catch { _ => false }
     assert !no_key
-    let fixed = try { og_engine.install.repair_on_device(src, root, inst, 0u64, secret)? } catch { _ => 99u64 }
+    let fixed = try { og_engine.install.repair_on_device(src, root, inst, 0u64, secret, "")? } catch { _ => 99u64 }
     assert fixed == 1u64
     assert og_engine.install.verify(root, inst).is_empty()
     true

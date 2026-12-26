@@ -17,6 +17,8 @@ pub struct Sources {
     token: str = ""
     /// This device's secret key once it is loaded, for licensed builds. Never shown or logged.
     device_secret: Vec<u8> = []
+    /// How this device is named to the server when it asks for a license.
+    device_id: str = ""
 }
 
 /// Makes sure this device has a key and, for the server source, that the signed-in account
@@ -30,6 +32,7 @@ priv fn ensure_device(mut s: State) needs { std.sys.Fs, og_engine.native.Http, o
         let ok = try { register_device(s.eng.server, s.src.token, keys.public)?; true } catch { _ => false }
         if !ok { return }
     }
+    s.src.device_id = og_engine.install.device_id_of(keys.public)
     s.src.device_secret = keys.secret.clone()
 }
 
@@ -139,7 +142,7 @@ pub fn pump(mut s: State) -> bool needs { std.sys.Fs, std.sys.Clock, og_engine.n
             let root = "${s.src.library}/${slug}"
             let data = "${s.src.library}/.og"
             ensure_device(mut s)
-            let job = try { og_engine.install.begin_on_device(src, slug, g.channel, g.version, g.publisher_pk, root, data, mut s.eng.q, s.src.device_secret)? } catch {
+            let job = try { og_engine.install.begin_on_device(src, slug, g.channel, g.version, g.publisher_pk, root, data, mut s.eng.q, s.src.device_secret, s.src.device_id)? } catch {
                 e => {
                     fail_game(mut s, slug, e)
                     return og_engine.queue.next_active(s.eng.q).is_some()

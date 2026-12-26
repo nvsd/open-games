@@ -5,7 +5,6 @@
 /// call fails with 501 and a message the page shows, rather than pretending it worked.
 namespace og.web
 
-const SV_NO_DELIVERIES: str = "This server does not keep a webhook delivery log yet."
 const SV_NO_DISCORD: str = "Discord sign-in is not set up on this server."
 
 @derive(std.Json)
@@ -281,7 +280,29 @@ priv fn sv_os_csv(os: Vec<str>) -> str {
 
 priv fn sv_batch(b: SvKeyBatch) -> KeyBatch {
     // The server keeps the creation time as Unix seconds; the page shows it as given.
-    KeyBatch { id: b.id, slug: b.game_slug.clone(), count: b.key_count, redeemed: b.redeemed, created: "", revoked: b.revoked }
+    KeyBatch { id: b.id, slug: b.game_slug.clone(), count: b.key_count, redeemed: b.redeemed, created: "", revoked: b.revoked, exportable: false }
+}
+
+@derive(std.Json)
+struct SvDelivery {
+    game_slug: str = ""
+    received_at: u64 = 0
+    event_type: str = ""
+    status: u64 = 0
+    result: str = ""
+}
+
+/// Unix seconds as "YYYY-MM-DD HH:MM" in UTC.
+priv fn sv_when(secs: u64) -> str {
+    let day: u64 = 86400
+    let days = (secs / day).to_i64()
+    if days < 0 || days > 2932896 { return "" }
+    let rest = secs % day
+    let hh = rest / 3600
+    let mm = (rest % 3600) / 60
+    let h2 = if hh < 10 { "0${hh}" } else { "${hh}" }
+    let m2 = if mm < 10 { "0${mm}" } else { "${mm}" }
+    "${std.time.format_date(std.time.civil_from_days(days))} ${h2}:${m2}"
 }
 
 priv fn sv_intent(i: SvIntent) -> CheckoutIntent {
@@ -479,7 +500,7 @@ pub layer Backend.Server(move base: str): Backend needs { http.Client } {
     }
     fn dev_create_keys(token: str, slug: str, count: u64) -> KeyBatch fails { ApiError } {
         let made: SvKeyBatchCreated = post<SvKeyBatchCreated>(base, "/api/dev/games/${enc(slug)}/keys", authed(token)?, std.json.encode(SvCountReq { count }))?
-        KeyBatch { id: made.batch_id, slug: slug.clone(), count: made.keys.len(), redeemed: 0, created: "", revoked: false }
+        KeyBatch { id: made.batch_id, slug: slug.clone(), count: made.keys.len(), redeemed: 0, created: "", revoked: false, keys: made.keys.clone(), exportable: false }
     }
     fn dev_export_keys(token: str, slug: str, batch: u64) -> Vec<str> fails { ApiError } {
         get<SvKeyBatchCreated>(base, "/api/dev/games/${enc(slug)}/keys/${batch}", authed(token)?)?.keys
@@ -488,8 +509,12 @@ pub layer Backend.Server(move base: str): Backend needs { http.Client } {
         let _ = send(base, true, "/api/dev/games/${enc(slug)}/keys/${batch}/revoke", authed(token)?, "")?
     }
     fn dev_deliveries(token: str, slug: str) -> Vec<WebhookDelivery> fails { ApiError } {
-        let _ = authed(token)?
-        fail api_err(501, SV_NO_DELIVERIES)
+        let rows: Vec<SvDelivery> = get<Vec<SvDelivery>>(base, "/api/dev/games/${enc(slug)}/webhooks/deliveries", authed(token)?)?
+        let out: Vec<WebhookDelivery> = []
+        for r in rows {
+            out.push(WebhookDelivery { slug: r.game_slug.clone(), at: sv_when(r.received_at), event: if r.event_type.len() > 0 { r.event_type.clone() } else { r.result.clone() }, status: r.status.to_u16() })
+        }
+        out
     }
     fn mock_settle(id: str, paid: bool) fails { ApiError } {
         fail api_err(404, "Not available on a real server.")
@@ -519,16 +544,20 @@ test "server backend: game page data, errors and unsupported calls" {
         http.ClientStubCtrl.on_get("/api/games/nope", 404, r#"{"code":"not_found","message":"game not found"}"#)
         let missing: str = try { Backend.game("nope")?.title } catch { ApiError { message, .. } => message }
         assert missing == "game not found"
-        let log: u16 = try { let _ = Backend.dev_deliveries("tok-1", "kiln")?; 200u16 } catch { ApiError { status, .. } => status }
-        assert log == 501
         http.ClientStubCtrl.on_get("/api/dev/games", 200, r#"[{"game":{"id":1,"slug":"kiln","title":"Kiln","developer":"D","description":"d","drm_free":true,"price_cents":0,"os_support":"windows","discord_invite":"","discord_guild_id":"g1","discord_owner_role_id":"r1","discord_release_webhook":"","support_webhook":"https://h.example","publisher_mldsa_pub_hex":"","owner_user_id":1},"checkout_url_template":"https://pay.example/{intent_id}","webhook_secret_set":true}]"#)
         let mine: Vec<Game> = Backend.dev_games("tok-1")?
         assert mine.len() == 1 && mine[0].discord_server_id == "g1" && mine[0].webhook_secret_set && mine[0].support_webhook == "https://h.example"
         http.ClientStubCtrl.on_get("/api/dev/games/kiln/keys", 200, r#"[{"id":4,"game_slug":"kiln","key_count":10,"redeemed":3,"created_at":1798245740,"revoked":false}]"#)
         let batches: Vec<KeyBatch> = Backend.dev_key_batches("tok-1", "kiln")?
         assert batches.len() == 1 && batches[0].id == 4 && batches[0].count == 10 && batches[0].redeemed == 3
-        http.ClientStubCtrl.on_get("/api/dev/games/kiln/keys/4", 200, r#"{"batch_id":4,"keys":["OG-aaaa-bbbb-cccc-dddd"]}"#)
-        assert Backend.dev_export_keys("tok-1", "kiln", 4)?.len() == 1
+        assert !batches[0].exportable
+        // New keys come back once, with the batch; a later export is refused by the server.
+        http.ClientStubCtrl.on_post("/api/dev/games/kiln/keys", 200, r#"{"game_slug":"kiln","batch_id":5,"keys":["OG-aaaa-bbbb-cccc-dddd","OG-eeee-ffff-0000-1111"]}"#)
+        let made: KeyBatch = Backend.dev_create_keys("tok-1", "kiln", 2)?
+        assert made.id == 5 && made.count == 2 && made.keys.len() == 2 && !made.exportable
+        http.ClientStubCtrl.on_get("/api/dev/games/kiln/keys/5", 410, r#"{"code":"keys_shown_once","message":"Keys are shown only once."}"#)
+        let refused: bool = try { let _ = Backend.dev_export_keys("tok-1", "kiln", 5)?; false } catch { ApiError { status, .. } => status == 410 }
+        assert refused
     }
 }
 
@@ -548,5 +577,14 @@ test "server backend: account, library and checkout shapes" {
         http.ClientStubCtrl.on_get("/api/discord/oauth-url", 200, r#"{"url":"https://discord.com/x","configured":false}"#)
         let connect: u16 = try { let _ = Backend.discord_connect_url("tok-1")?; 200u16 } catch { ApiError { status, .. } => status }
         assert connect == 503
+    }
+}
+
+test "server backend: the webhook delivery log is read from the server" {
+    provide { http.Client.Stub(.empty()), Backend.Server("http://api.test") } {
+        http.ClientStubCtrl.on_get("/api/dev/games/kiln/webhooks/deliveries", 200, r#"[{"id":"a1","game_slug":"kiln","received_at":1798156800,"event_type":"payment.succeeded","status":200,"result":"entitlement granted"},{"id":"a2","game_slug":"kiln","received_at":1798156860,"event_type":"","status":401,"result":"invalid_signature"}]"#)
+        let rows: Vec<WebhookDelivery> = Backend.dev_deliveries("tok", "kiln")?
+        assert rows.len() == 2 && rows[0].status == 200 && rows[0].event == "payment.succeeded"
+        assert rows[0].at == "2026-12-25 00:00" && rows[1].at == "2026-12-25 00:01" && rows[1].event == "invalid_signature"
     }
 }

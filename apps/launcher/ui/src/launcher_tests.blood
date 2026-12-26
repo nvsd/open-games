@@ -506,9 +506,9 @@ test "live server: register, load the catalog, claim, and install a real build" 
     }
 }
 
-priv fn live_drm_begin(base: str, token: str, slug: str, pk: [u8], dir: str, secret: [u8], mut q: og_engine.queue.Queue) -> str needs { std.sys.Host, og_engine.native.Http, og_engine.native.Ossl } {
+priv fn live_drm_begin(base: str, token: str, slug: str, pk: [u8], dir: str, secret: [u8], device_id: str, mut q: og_engine.queue.Queue) -> str needs { std.sys.Host, og_engine.native.Http, og_engine.native.Ossl } {
     let src = og_engine.install.Source.Https { base: base.clone(), token: token.clone() }
-    let job = try { og_engine.install.begin_on_device(src, slug, "main", "latest", pk, "${dir}/game", "${dir}/data", mut q, secret)? } catch {
+    let job = try { og_engine.install.begin_on_device(src, slug, "main", "latest", pk, "${dir}/game", "${dir}/data", mut q, secret, device_id)? } catch {
         og_engine.install.InstallError.Fetch { why } => return "fetch: ${why}"
         og_engine.install.InstallError.Untrusted { why } => return "untrusted: ${why}"
         og_engine.install.InstallError.BadChunk { id } => return "bad chunk ${id}"
@@ -545,22 +545,26 @@ test "live server: a licensed build installs only for an owner on a registered d
         let same = if again is .Some(k) { k.secret == secret } else { false }
 
         // Not an owner: the server will not serve the build at all.
-        let stranger = live_drm_begin(base, token, slug, pk, dir, secret, mut s.eng.q)
+        let id = og_engine.install.device_id_of(public)
+        let stranger = live_drm_begin(base, token, slug, pk, dir, secret, id, mut s.eng.q)
         try { claim_free(mut s.eng, token, slug)? } catch { e => assert e.text() == "claimed" }
         // Owner, but this device is not registered with the account yet: no license.
-        let unregistered = live_drm_begin(base, token, slug, pk, dir, secret, mut s.eng.q)
+        let unregistered = live_drm_begin(base, token, slug, pk, dir, secret, id, mut s.eng.q)
         let registered = try { register_device(base, token, public)?; true } catch { _ => false }
         // Owner without the device secret: refused before any chunk is fetched.
-        let keyless = live_drm_begin(base, token, slug, pk, dir, [], mut s.eng.q)
+        let keyless = live_drm_begin(base, token, slug, pk, dir, [], id, mut s.eng.q)
         // Owner on the registered device: installs.
-        let owner = live_drm_begin(base, token, slug, pk, dir, secret, mut s.eng.q)
+        // A second device joins the same account; the first one must still be able to install.
+        let second = try { og_engine.trust.device_keygen()?.public } catch { _ => [] }
+        let second_ok = try { register_device(base, token, second)?; true } catch { _ => false }
+        let owner = live_drm_begin(base, token, slug, pk, dir, secret, id, mut s.eng.q)
         let installed = og_engine.install.installed("${dir}/data", slug)
         let clean = if installed is .Some(m) { og_engine.install.verify("${dir}/game", m).is_empty() && m.files.len() > 0 && m.drm_salt_hex.len() > 0 } else { false }
         tmp.close_quiet()
         assert secret.len() == og_engine.trust.KEM_PRIV_LEN && same
         assert stranger.starts_with("fetch: ")
         assert unregistered.starts_with("fetch: ")
-        assert registered
+        assert registered && second_ok
         assert keyless.starts_with("untrusted: ")
         assert owner == "ok"
         assert clean

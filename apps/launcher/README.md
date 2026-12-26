@@ -42,7 +42,9 @@ machine trusts.
 
 To prove the whole path against a running server, publish a free DRM-free game with slug
 `kiln` (`og push <dir> --remote http://127.0.0.1:8080 --token <token> --game kiln ...`, then
-mark its scan clean and publish it) and run:
+mark its scan clean and publish it) and run. Recording a scan needs the scanning
+service's token (`OG_SCANNER_TOKEN` on the server, sent as the bearer token), or
+`OG_OWNER_MAY_SCAN=1` on a development server so the owner can do it:
 
 ```sh
 OG_LIVE_SERVER=https://localhost:8443 blood test -k "live server: register"
@@ -57,7 +59,7 @@ Licensed (DRM) builds install too. Before the first install after signing in, th
 loads or creates this device's X25519MLKEM768 keypair in `<library>/.og/device/` (an
 owner-only folder; the secret key never leaves the device) and registers the public key
 with the account (`POST /api/auth/device-key`). The engine then asks the server for the
-build key wrapped for this device. The server keeps one device key per account, so
-signing in on a second device replaces the first. To prove that path, publish a free game
+build key wrapped for this device, naming the device by the SHA-256 of its public key.
+An account can have up to five devices registered; a sixth replaces the oldest. To prove that path, publish a free game
 with DRM on (`og push ... --drm --kem-pub <pub> --kem-key <key> --remote ...`) and run the
 live test with `OG_LIVE_DRM_GAME=<slug>` as well.

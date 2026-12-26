@@ -114,6 +114,11 @@ priv fn hex_val(b: u8) -> u64 {
     16u64
 }
 
+/// How a device is named to the server: SHA-256 of its public key, lowercase hex.
+pub fn device_id_of(device_public: [u8]) -> str needs { og_engine.native.Ossl } {
+    try { og_engine.trust.sha256_hex(device_public)? } catch { og_engine.trust.TrustError.NotVerified { .. } => "" }
+}
+
 /// Lowercase hex of `bytes`.
 pub fn hex_encode(bytes: [u8]) -> str {
     let hex = "0123456789abcdef"
@@ -224,7 +229,7 @@ priv fn fetch_chunk_bytes(src: Source, c: og_engine.plan.ChunkRef, cap_bps: u64,
 /// From the server the key comes as a grant wrapped for this device, which the server
 /// gives only to an account that owns the game. From a local folder it comes from the
 /// envelope in the signed manifest. Either way it needs this device's secret key.
-priv fn drm_key_for(src: Source, m: og_engine.plan.Manifest, device_secret: [u8]) -> (Vec<u8>, Vec<u8>) needs { og_engine.native.Http, og_engine.native.Ossl } fails { InstallError } {
+priv fn drm_key_for(src: Source, m: og_engine.plan.Manifest, device_secret: [u8], device_id: str) -> (Vec<u8>, Vec<u8>) needs { og_engine.native.Http, og_engine.native.Ossl } fails { InstallError } {
     if m.drm_salt_hex.is_empty() {
         return ([], [])
     }
@@ -234,10 +239,13 @@ priv fn drm_key_for(src: Source, m: og_engine.plan.Manifest, device_secret: [u8]
     }
     let key = match src {
         Source.Https { base, token } => {
-            let url = try { og_engine.api.grant_url(base, m.slug, m.channel, m.version)? } catch { og_engine.api.ApiError.BadInput { .. } => fail InstallError.Fetch { why: "bad slug, channel or version" } }
+            let url = try { og_engine.api.grant_url(base, m.slug, m.channel, m.version, device_id)? } catch { og_engine.api.ApiError.BadInput { .. } => fail InstallError.Fetch { why: "bad slug, channel or version" } }
             let r = try { og_engine.http.get(url, token, 65536u64, 0u64)? } catch { _ => fail InstallError.Fetch { why: "license request failed" } }
             if r.status == 401u64 || r.status == 403u64 {
                 fail InstallError.Fetch { why: "this account does not own the game" }
+            }
+            if r.status == 400u64 {
+                fail InstallError.Fetch { why: "this device is not registered with the account" }
             }
             if r.status != 200u64 {
                 fail InstallError.Fetch { why: "the server has no license for this build (${r.status})" }
@@ -432,16 +440,18 @@ pub enum Progress {
 /// Fetches and verifies the manifest and plans the work. Nothing in the
 /// install folder is touched. If `slug` is in the queue its totals are set.
 pub fn begin(src: Source, slug: str, channel: str, version: str, publisher_pk: [u8], root: str, data_dir: str, mut q: og_engine.queue.Queue) -> Job needs { std.sys.Fs, std.sys.Clock, og_engine.native.Http, og_engine.native.Ossl } fails { InstallError } {
-    begin_on_device(src, slug, channel, version, publisher_pk, root, data_dir, mut q, [])?
+    begin_on_device(src, slug, channel, version, publisher_pk, root, data_dir, mut q, [], "")?
 }
 
 /// `begin` for a signed-in device. `device_secret` is this device's X25519MLKEM768
 /// secret key, needed to install a licensed build; pass an empty value to allow only
 /// DRM-free builds. The secret is used to unwrap the build key and is not kept.
-pub fn begin_on_device(src: Source, slug: str, channel: str, version: str, publisher_pk: [u8], root: str, data_dir: str, mut q: og_engine.queue.Queue, device_secret: [u8]) -> Job needs { std.sys.Fs, std.sys.Clock, og_engine.native.Http, og_engine.native.Ossl } fails { InstallError } {
+/// `device_id` names this device to the server (`device_id_of` its public key), so an
+/// account with several devices gets the license wrapped for this one.
+pub fn begin_on_device(src: Source, slug: str, channel: str, version: str, publisher_pk: [u8], root: str, data_dir: str, mut q: og_engine.queue.Queue, device_secret: [u8], device_id: str) -> Job needs { std.sys.Fs, std.sys.Clock, og_engine.native.Http, og_engine.native.Ossl } fails { InstallError } {
     let signed = fetch_manifest_bytes(src, slug, channel, version)?
     let m = open_manifest(signed, publisher_pk, slug, channel, version)?
-    let (drm_key, drm_salt) = drm_key_for(src, m, device_secret)?
+    let (drm_key, drm_salt) = drm_key_for(src, m, device_secret, device_id)?
     let old = installed(data_dir, slug)
     let plan = og_engine.plan.plan_update(old, m)
     match og_engine.queue.index_of(q, slug) {
@@ -571,18 +581,18 @@ pub fn run(src: Source, slug: str, channel: str, version: str, publisher_pk: [u8
 /// Verify/Repair: re-fetches only the chunks that fail their hash and writes
 /// them in place. Returns how many chunks were repaired.
 pub fn repair(src: Source, root: str, m: og_engine.plan.Manifest, cap_bps: u64) -> u64 needs { std.sys.Fs, std.sys.Clock, og_engine.native.Http, og_engine.native.Ossl } fails { InstallError } {
-    repair_on_device(src, root, m, cap_bps, [])?
+    repair_on_device(src, root, m, cap_bps, [], "")?
 }
 
 /// `repair` for a signed-in device; see `begin_on_device` for `device_secret`.
-pub fn repair_on_device(src: Source, root: str, m: og_engine.plan.Manifest, cap_bps: u64, device_secret: [u8]) -> u64 needs { std.sys.Fs, std.sys.Clock, og_engine.native.Http, og_engine.native.Ossl } fails { InstallError } {
+pub fn repair_on_device(src: Source, root: str, m: og_engine.plan.Manifest, cap_bps: u64, device_secret: [u8], device_id: str) -> u64 needs { std.sys.Fs, std.sys.Clock, og_engine.native.Http, og_engine.native.Ossl } fails { InstallError } {
     let bad = verify(root, m)
     let plan = og_engine.plan.plan_repair(m, bad)
     let fixed: u64 = 0u64
     if plan.steps.is_empty() {
         return fixed
     }
-    let (drm_key, drm_salt) = drm_key_for(src, m, device_secret)?
+    let (drm_key, drm_salt) = drm_key_for(src, m, device_secret, device_id)?
     for s in plan.steps {
         let bytes = fetch_chunk_bytes(src, s.chunk, cap_bps, drm_key, drm_salt)?
         if !chunk_matches(s.chunk, bytes) {

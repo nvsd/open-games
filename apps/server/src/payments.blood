@@ -122,7 +122,6 @@ pub fn redeem_key(user_id: i64, code: str) -> EntitlementRow needs { sql.Db, std
         fail api_err(409u16, "key_used", "redeem key already redeemed")
     }
 
-    forget_redeemed_key(code_hash)
     mint_signed_entitlement(key.game_slug, user_id, core.PaymentRail.RedeemKey, "redeem_key", code_hash)?
 }
 

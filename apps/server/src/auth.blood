@@ -124,6 +124,9 @@ pub fn register_user(req: RegisterReq) -> AuthResponse needs { sql.Db, std.sys.C
         _ => fail api_err(409u16, "conflict", "username or email already exists")
     }
 
+    if !req.device_kem_pub_hex.is_empty() {
+        let _ = remember_device(user.id, req.device_kem_pub_hex)?
+    }
     let token = create_session_token(user.id)?
     AuthResponse { token: move token, user: move user }
 }
@@ -155,6 +158,7 @@ pub fn login_user(req: LoginReq) -> AuthResponse needs { sql.Db, std.sys.Clock, 
     let final_kem = if !req.device_kem_pub_hex.is_empty() {
         let k = req.device_kem_pub_hex.clone()
         let uid = creds.id
+        let _ = remember_device(uid, k)?
         try {
             let _ = sql"UPDATE users SET device_kem_pub_hex = $k WHERE id = $uid".exec()?
         } catch {

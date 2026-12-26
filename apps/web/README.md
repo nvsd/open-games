@@ -112,9 +112,10 @@ With `OG_API_URL` set (and `OG_API_IS_MOCK` unset) the site uses `Backend.Server
 (`src/server_backend.blood`), which speaks the shapes in `apps/server/src/schema.blood`.
 Browse, search, game page, register, sign in, claim, redeem, checkout intent, reviews,
 library, and in the developer portal: my games, new and edited listings, publisher key,
-payment setup, redeem key batches (generate, export, revoke), builds, publish, and Discord
-status. Listings carry tags, images, sizes and the latest published version, and the
+payment setup, redeem key batches (generate, revoke; new keys are shown once and the
+server keeps only their hashes), the payment webhook delivery log, builds, publish, and
+Discord status. Listings carry tags, images, sizes and the latest published version, and the
 catalogue filters by OS, price and tag on the server. Not yet served by the server, so
-shown empty or refused with a message: pay-what-you-want amounts, the webhook delivery log, and the extra
+shown empty or refused with a message: pay-what-you-want amounts and the extra
 developer portal data behind `DevApi`.
 `Backend.Remote` and `--mock-api` remain for the mock contract only.

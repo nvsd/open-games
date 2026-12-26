@@ -118,6 +118,11 @@ pub struct KeyBatch {
     pub redeemed: u64
     pub created: str
     pub revoked: bool
+    /// The new keys, present only in the answer to generating a batch on a server that shows
+    /// keys once. Never stored by the site.
+    pub keys: Vec<str> = []
+    /// False when the server keeps no readable keys, so there is nothing to export later.
+    pub exportable: bool = true
 }
 
 @derive(std.Json)

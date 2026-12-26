@@ -67,6 +67,14 @@ Optional 1Password / `.env` integrations:
 ./target/og verify ./installed --store ./store --game my-game --pub-key ./keys/publisher.mldsa65.pub
 ```
 
+## Server settings worth knowing
+
+- `OG_SCANNER_TOKEN`: bearer token of the service that records malware scan results (`POST /api/dev/games/{slug}/releases/{channel}/{version}/scan`). A developer's own session is refused, so nobody can mark their own build clean. At least 16 characters.
+- `OG_OWNER_MAY_SCAN=1`: development only. Lets a game's owner record the scan result when no scanning service is set up.
+- Discord accounts are linked only through Discord's own sign-in (`/api/discord/oauth-url`, then `/api/discord/callback`). `POST /api/discord/connect`, which took an ID from the client, now answers 410.
+- Redeem keys are returned once, when a batch is generated. Only hashes are stored.
+- An account can register up to five device keys for licensed builds; `drm-grant?device=<sha256 of the public key>` picks one.
+
 ## License
 
 [MIT](LICENSE)
