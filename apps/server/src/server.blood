@@ -78,7 +78,10 @@ fn handle_list_games(req: http.Request) -> http.Response needs { sql.Db } {
         _ => return err_resp(api_err(500u16, "db_error", "failed to list games"))
     }
 
-    let filtered = Vec.new<GameRow>()
+    let os_want = query_param(req, "os") ?? ""
+    let price_want = query_param(req, "price") ?? ""
+    let tag_want = query_param(req, "tag") ?? ""
+    let filtered = Vec.new<GameListing>()
     for g in move rows {
         if only_drm_free && !g.drm_free { continue }
         match q_opt {
@@ -89,7 +92,8 @@ fn handle_list_games(req: http.Request) -> http.Response needs { sql.Db } {
             }
             .None => {}
         }
-        filtered.push(move g)
+        let listing = try { listing_of(g)? } catch { e => return err_resp(e) }
+        if listing_matches(listing, os_want, price_want, tag_want) { filtered.push(move listing) }
     }
     http.Response.json(200u16, filtered)
 }
@@ -129,7 +133,10 @@ fn handle_get_game(req: http.Request) -> http.Response needs { sql.Db } {
         _ => return err_resp(api_err(500u16, "db_error", "game lookup failed"))
     }
     match move found {
-        .Some(g) => http.Response.json(200u16, g),
+        .Some(g) => match try listing_of(g) {
+            .Ok(listing) => http.Response.json(200u16, listing),
+            .Err(e) => err_resp(e),
+        },
         .None => err_resp(api_err(404u16, "not_found", "game not found")),
     }
 }
@@ -336,6 +343,14 @@ pub layer OpenGamesApp: http.App needs { sql.Db, std.sys.Clock, pqcrypto.Crypto,
         b.add(.Get, "/api/depot/{slug}/{channel}/{version}/drm-grant", 47u32)?
         // Dev Portal & Releases
         b.add(.Post, "/api/dev/games/{slug}/keys", 50u32)?
+        b.add(.Get, "/api/dev/games", 70u32)?
+        b.add(.Post, "/api/dev/games/{slug}", 71u32)?
+        b.add(.Get, "/api/dev/games/{slug}/keys", 72u32)?
+        b.add(.Get, "/api/dev/games/{slug}/keys/{batch}", 73u32)?
+        b.add(.Post, "/api/dev/games/{slug}/keys/{batch}/revoke", 74u32)?
+        b.add(.Get, "/api/dev/games/{slug}/webhooks/deliveries", 77u32)?
+        b.add(.Get, "/api/discord/status", 75u32)?
+        b.add(.Post, "/api/discord/disconnect", 76u32)?
         b.add(.Post, "/api/dev/games/{slug}/publisher-key", 51u32)?
         b.add(.Post, "/api/dev/games/{slug}/webhooks", 52u32)?
         b.add(.Post, "/api/dev/games/{slug}/discord", 53u32)?
@@ -389,8 +404,10 @@ pub layer OpenGamesApp: http.App needs { sql.Db, std.sys.Clock, pqcrypto.Crypto,
             14u32 => {
                 let user = try { require_user(req.bearer())? } catch { e => return with_cors(err_resp(e)) }
                 let body = try { parse_json_body<DeviceKeyReq>(req)? } catch { e => return with_cors(err_resp(e)) }
-                let k = body.device_kem_pub_hex.clone()
+                let k = body.device_kem_pub_hex.trim()
                 let uid = user.id
+                // Earlier devices stay registered; this one becomes the default.
+                let _ = try { remember_device(uid, k)? } catch { e => return with_cors(err_resp(e)) }
                 let updated = try {
                     sql"UPDATE users SET device_kem_pub_hex = $k WHERE id = $uid RETURNING id, username, email, discord_id, device_kem_pub_hex"
                         .returning_one<UserRow>()?
@@ -467,8 +484,14 @@ pub layer OpenGamesApp: http.App needs { sql.Db, std.sys.Clock, pqcrypto.Crypto,
                 let slug = req.param(0u64) ?? ""
                 let sig = req.header("X-OG-Signature")
                 match try process_payment_webhook(slug, sig, req.body_bytes()) {
-                    .Ok(res) => http.Response.json(200u16, res),
-                    .Err(e) => err_resp(e),
+                    .Ok(res) => {
+                        record_webhook_delivery(slug, req.body_bytes(), 200u16, res.message)
+                        http.Response.json(200u16, res)
+                    }
+                    .Err(e) => {
+                        record_webhook_delivery(slug, req.body_bytes(), e.status, e.code)
+                        err_resp(e)
+                    }
                 }
             }
             39u32 => {
@@ -511,7 +534,8 @@ pub layer OpenGamesApp: http.App needs { sql.Db, std.sys.Clock, pqcrypto.Crypto,
                 let slug = req.param(0u64) ?? ""
                 let channel = req.param(1u64) ?? "main"
                 let version = req.param(2u64) ?? ""
-                match try issue_buyer_drm_grant(user, slug, channel, version) {
+                let device = query_param(req, "device") ?? ""
+                match try issue_buyer_drm_grant(user, slug, channel, version, device) {
                     .Ok(grant) => http.Response.json(200u16, grant),
                     .Err(e) => err_resp(e),
                 }
@@ -520,7 +544,7 @@ pub layer OpenGamesApp: http.App needs { sql.Db, std.sys.Clock, pqcrypto.Crypto,
                 let user = try { require_user(req.bearer())? } catch { e => return with_cors(err_resp(e)) }
                 let slug = req.param(0u64) ?? ""
                 let body = try { parse_json_body<GenerateKeysReq>(req)? } catch { e => return with_cors(err_resp(e)) }
-                match try generate_redeem_keys(user.id, slug, body.count) {
+                match try create_key_batch(user.id, slug, body.count) {
                     .Ok(res) => http.Response.json(201u16, res),
                     .Err(e) => err_resp(e),
                 }
@@ -571,12 +595,12 @@ pub layer OpenGamesApp: http.App needs { sql.Db, std.sys.Clock, pqcrypto.Crypto,
                 }
             }
             54u32 => {
-                let user = try { require_user(req.bearer())? } catch { e => return with_cors(err_resp(e)) }
+                let caller = try { scan_caller(req.bearer())? } catch { e => return with_cors(err_resp(e)) }
                 let slug = req.param(0u64) ?? ""
                 let channel = req.param(1u64) ?? "main"
                 let version = req.param(2u64) ?? ""
                 let body = try { parse_json_body<ScanResultReq>(req)? } catch { e => return with_cors(err_resp(e)) }
-                match try scan_release(user.id, slug, channel, version, body) {
+                match try scan_release(caller, slug, channel, version, body) {
                     .Ok(rel) => http.Response.json(200u16, rel),
                     .Err(e) => err_resp(e),
                 }
@@ -592,19 +616,76 @@ pub layer OpenGamesApp: http.App needs { sql.Db, std.sys.Clock, pqcrypto.Crypto,
                     .Err(e) => err_resp(e),
                 }
             }
+            70u32 => {
+                let user = try { require_user(req.bearer())? } catch { e => return with_cors(err_resp(e)) }
+                match try list_dev_games(user.id) {
+                    .Ok(rows) => http.Response.json(200u16, rows),
+                    .Err(e) => err_resp(e),
+                }
+            }
+            71u32 => {
+                let user = try { require_user(req.bearer())? } catch { e => return with_cors(err_resp(e)) }
+                let slug = req.param(0u64) ?? ""
+                let body = try { parse_json_body<UpdateGameReq>(req)? } catch { e => return with_cors(err_resp(e)) }
+                match try update_game(user.id, slug, body) {
+                    .Ok(g) => http.Response.json(200u16, g),
+                    .Err(e) => err_resp(e),
+                }
+            }
+            72u32 => {
+                let user = try { require_user(req.bearer())? } catch { e => return with_cors(err_resp(e)) }
+                let slug = req.param(0u64) ?? ""
+                match try list_key_batches(user.id, slug) {
+                    .Ok(rows) => http.Response.json(200u16, rows),
+                    .Err(e) => err_resp(e),
+                }
+            }
+            73u32 => {
+                let user = try { require_user(req.bearer())? } catch { e => return with_cors(err_resp(e)) }
+                let slug = req.param(0u64) ?? ""
+                let batch = std.num.parse_i64(req.param(1u64) ?? "") ?? 0i64
+                match try export_key_batch(user.id, slug, batch) {
+                    .Ok(res) => http.Response.json(200u16, res),
+                    .Err(e) => err_resp(e),
+                }
+            }
+            77u32 => {
+                let user = try { require_user(req.bearer())? } catch { e => return with_cors(err_resp(e)) }
+                let slug = req.param(0u64) ?? ""
+                match try list_webhook_deliveries(user.id, slug) {
+                    .Ok(res) => http.Response.json(200u16, res),
+                    .Err(e) => err_resp(e),
+                }
+            }
+            74u32 => {
+                let user = try { require_user(req.bearer())? } catch { e => return with_cors(err_resp(e)) }
+                let slug = req.param(0u64) ?? ""
+                let batch = std.num.parse_i64(req.param(1u64) ?? "") ?? 0i64
+                match try revoke_key_batch(user.id, slug, batch) {
+                    .Ok(res) => http.Response.json(200u16, res),
+                    .Err(e) => err_resp(e),
+                }
+            }
+            75u32 => {
+                match try require_user(req.bearer()) {
+                    .Ok(u) => http.Response.json(200u16, discord_status(u)),
+                    .Err(e) => err_resp(e),
+                }
+            }
+            76u32 => {
+                let user = try { require_user(req.bearer())? } catch { e => return with_cors(err_resp(e)) }
+                match try discord_disconnect(user.id) {
+                    .Ok(res) => http.Response.json(200u16, res),
+                    .Err(e) => err_resp(e),
+                }
+            }
             59u32 => http.Response.json(200u16, get_discord_oauth_url()),
             60u32 => {
-                let user = try { require_user(req.bearer())? } catch { e => return with_cors(err_resp(e)) }
-                let body = try { parse_json_body<DiscordConnectReq>(req)? } catch { e => return with_cors(err_resp(e)) }
-                let did = body.discord_id.clone()
-                let uid = user.id
-                let updated = try {
-                    sql"UPDATE users SET discord_id = $did WHERE id = $uid RETURNING id, username, email, discord_id, device_kem_pub_hex"
-                        .returning_one<UserRow>()?
-                } catch {
-                    _ => return with_cors(err_resp(api_err(500u16, "db_error", "failed to link discord")))
-                }
-                http.Response.json(200u16, updated)
+                // This used to link whatever Discord ID the client sent, which let anyone claim
+                // another person's Discord account and its owner roles. Linking now only happens
+                // through Discord's own sign-in (`/api/discord/oauth-url`, then `/callback`).
+                let _ = try { require_user(req.bearer())? } catch { e => return with_cors(err_resp(e)) }
+                err_resp(api_err(410u16, "use_discord_sign_in", "link Discord through /api/discord/oauth-url and /api/discord/callback"))
             }
             61u32 => {
                 let user = try { require_user(req.bearer())? } catch { e => return with_cors(err_resp(e)) }
@@ -642,7 +723,7 @@ pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error, pqcrypto.C
 
         provide {
             EphemeralAuthority(auth_kp.public_key, auth_kp.secret_key),
-            StaticConfig(cfg.r2, cfg.discord),
+            StaticConfig(cfg.r2, cfg.discord, cfg.scan),
             TokenBucketRateLimit(move lim),
             depot.LocalFsStore(cfg.store_dir)
         } {

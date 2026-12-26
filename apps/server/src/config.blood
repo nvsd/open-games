@@ -14,6 +14,15 @@ pub struct DiscordConfig {
     pub redirect_uri: str
 }
 
+/// Who may record a build's malware scan result.
+pub struct ScanConfig {
+    /// Bearer token of the scanning service (`OG_SCANNER_TOKEN`). Empty means none is set up.
+    pub scanner_token: str
+    /// `OG_OWNER_MAY_SCAN=1`: a game's owner may record the result themselves. For local
+    /// development only; on a public server it lets a developer wave their own build through.
+    pub owner_may_scan: bool
+}
+
 pub struct ServerConfig {
     pub host: str
     pub port: u16
@@ -24,15 +33,21 @@ pub struct ServerConfig {
     pub keys_dir: str
     pub r2: R2Config
     pub discord: DiscordConfig
+    pub scan: ScanConfig
 }
 
 /// Service providing runtime server configuration (loaded from env + 1Password mounted `.env`).
 pub service AppConfig {
     fn r2_config() -> R2Config
     fn discord_config() -> DiscordConfig
+    fn scan_config() -> ScanConfig
 }
 
-pub layer StaticConfig(r2: R2Config, discord: DiscordConfig): AppConfig {
+pub layer StaticConfig(r2: R2Config, discord: DiscordConfig, scan: ScanConfig): AppConfig {
+    fn scan_config() -> ScanConfig {
+        ScanConfig { scanner_token: scan.scanner_token.clone(), owner_may_scan: scan.owner_may_scan }
+    }
+
     fn r2_config() -> R2Config {
         R2Config {
             account_id: r2.account_id.clone()
@@ -127,6 +142,10 @@ pub fn load_server_config() -> ServerConfig needs { std.sys.Env, std.sys.Fs } {
             client_secret: env_any(["DISCORD_CLIENT_SECRET", "AUTH_DISCORD_CLIENT_SECRET"], dotenv, "")
             bot_token: env_any(["DISCORD_BOT_TOKEN"], dotenv, "")
             redirect_uri: env_or_dotenv("DISCORD_REDIRECT_URI", dotenv, "http://127.0.0.1:8080/api/discord/callback")
+        }
+        scan: ScanConfig {
+            scanner_token: env_any(["OG_SCANNER_TOKEN"], dotenv, "")
+            owner_may_scan: env_or_dotenv("OG_OWNER_MAY_SCAN", dotenv, "") == "1"
         }
     }
 }

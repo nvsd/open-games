@@ -1,0 +1,510 @@
+namespace server;
+
+// Developer portal endpoints beyond the first API table: my games with their
+// owner-only settings, listing edits, redeem key batches, and Discord link status.
+
+/// A listing as its owner sees it, including settings the public catalogue hides.
+@derive(std.Json, sql.Row, Eq, Show)
+pub struct DevGameRow {
+    pub id: i64
+    pub slug: str
+    pub title: str
+    pub developer: str
+    pub description: str
+    pub drm_free: bool
+    pub price_cents: i64
+    pub os_support: str
+    pub discord_invite: str
+    pub discord_guild_id: str
+    pub discord_owner_role_id: str
+    pub discord_release_webhook: str
+    pub support_webhook: str
+    pub publisher_mldsa_pub_hex: str
+    pub owner_user_id: i64
+}
+
+/// `GET /api/dev/games` entry. The webhook signing secret is never returned.
+@derive(std.Json, Eq, Show)
+pub struct DevGameRes {
+    pub game: DevGameRow
+    pub checkout_url_template: str
+    pub webhook_secret_set: bool
+    pub tags: Vec<str>
+    pub media: Vec<str>
+}
+
+@derive(std.Json)
+pub struct UpdateGameReq {
+    pub title: str
+    pub developer: str
+    pub description: str = ""
+    pub drm_free: bool = true
+    pub price_cents: i64 = 0i64
+    pub os_support: str = "windows,macos,linux"
+    pub discord_invite: str = ""
+    pub support_webhook: str = ""
+    /// Up to 8 short tags and up to 12 https image addresses (cover first).
+    pub tags: Vec<str> = []
+    pub media: Vec<str> = []
+}
+
+@derive(sql.Row)
+struct AdapterTemplateRow {
+    checkout_url_template: str
+}
+
+@derive(std.Json, sql.Row, Eq, Show)
+pub struct KeyBatchRow {
+    pub id: i64
+    pub game_slug: str
+    pub key_count: i64
+    pub redeemed: i64
+    pub created_at: i64
+    pub revoked: bool
+}
+
+@derive(sql.Row)
+struct BatchIdRow {
+    id: i64
+}
+
+@derive(sql.Row)
+struct BatchCodeRow {
+    code: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct KeyBatchCreated {
+    pub game_slug: str
+    pub batch_id: i64
+    pub keys: Vec<str>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct KeyBatchExport {
+    pub batch_id: i64
+    pub keys: Vec<str>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DiscordStatusRes {
+    pub linked: bool
+    pub discord_id: str
+}
+
+@derive(sql.Row)
+struct ExtrasRow {
+    tags: str
+    media: str
+}
+
+pub struct GameExtras {
+    pub tags: Vec<str>
+    pub media: Vec<str>
+}
+
+fn join_lines(parts: Vec<str>, sep: str) -> str {
+    let out = ""
+    for p in parts {
+        if !out.is_empty() { out.push(sep) }
+        out.push(p.trim())
+    }
+    out
+}
+
+fn split_kept(text: str, sep: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for part in text.split(sep) {
+        let one = part.trim()
+        if !one.is_empty() { out.push(one.clone()) }
+    }
+    out
+}
+
+/// A listing's tags and images, empty when none were saved.
+pub fn game_extras(game_slug: str) -> GameExtras needs { sql.Db } fails { ApiErr } {
+    let found = try {
+        sql"SELECT tags, media FROM game_extras WHERE game_slug = $game_slug".query_opt<ExtrasRow>()?
+    } catch {
+        _ => fail api_err(500u16, "db_error", "listing details lookup failed")
+    }
+    match move found {
+        .Some(x) => GameExtras { tags: split_kept(x.tags, ","), media: split_kept(x.media, "\n") },
+        .None => GameExtras { tags: Vec.new<str>(), media: Vec.new<str>() },
+    }
+}
+
+/// A catalogue entry: the listing, plus its tags, images, and the size and version of the
+/// newest published build on the main channel.
+@derive(std.Json, Eq, Show)
+pub struct GameListing {
+    pub id: i64
+    pub slug: str
+    pub title: str
+    pub developer: str
+    pub description: str
+    pub drm_free: bool
+    pub price_cents: i64
+    pub os_support: str
+    pub discord_invite: str
+    pub publisher_mldsa_pub_hex: str
+    pub owner_user_id: i64
+    pub tags: Vec<str>
+    pub media: Vec<str>
+    pub latest_version: str
+    pub download_bytes: i64
+    pub installed_bytes: i64
+}
+
+@derive(sql.Row)
+struct LatestRow {
+    version: str
+}
+
+@derive(sql.Row)
+struct SizeRow {
+    raw_bytes: i64
+    stored_bytes: i64
+}
+
+pub fn listing_of(g: GameRow) -> GameListing needs { sql.Db } fails { ApiErr } {
+    let slug = g.slug.clone()
+    let extras = game_extras(slug)?
+    let yes = true
+    let latest = try {
+        sql"SELECT version FROM releases WHERE game_slug = $slug AND channel = 'main' AND published = $yes ORDER BY id DESC LIMIT 1".query_opt<LatestRow>()?
+    } catch {
+        _ => fail api_err(500u16, "db_error", "latest release lookup failed")
+    }
+    let version = match move latest {
+        .Some(r) => r.version.clone(),
+        .None => "",
+    }
+    let raw: i64 = 0i64
+    let stored: i64 = 0i64
+    if !version.is_empty() {
+        let ver = version.clone()
+        let size = try {
+            sql"SELECT raw_bytes, stored_bytes FROM release_sizes WHERE game_slug = $slug AND channel = 'main' AND version = $ver".query_opt<SizeRow>()?
+        } catch {
+            _ => fail api_err(500u16, "db_error", "release size lookup failed")
+        }
+        if size is .Some(sz) {
+            raw = sz.raw_bytes
+            stored = sz.stored_bytes
+        }
+    }
+    GameListing {
+        id: g.id, slug: g.slug.clone(), title: g.title.clone(), developer: g.developer.clone(), description: g.description.clone(),
+        drm_free: g.drm_free, price_cents: g.price_cents, os_support: g.os_support.clone(), discord_invite: g.discord_invite.clone(),
+        publisher_mldsa_pub_hex: g.publisher_mldsa_pub_hex.clone(), owner_user_id: g.owner_user_id,
+        tags: extras.tags.clone(), media: extras.media.clone(), latest_version: version, download_bytes: stored, installed_bytes: raw,
+    }
+}
+
+/// Catalogue filters beyond the search text: operating system, free or paid, and tag.
+pub fn listing_matches(l: GameListing, os: str, price: str, tag: str) -> bool {
+    if price == "free" && l.price_cents != 0i64 { return false }
+    if price == "paid" && l.price_cents == 0i64 { return false }
+    if !os.is_empty() {
+        let found = false
+        for part in l.os_support.split(",") { if part.trim() == os { found = true } }
+        if !found { return false }
+    }
+    if !tag.is_empty() {
+        let found = false
+        let want = std.text.ascii_lower_str(tag)
+        for t in l.tags { if std.text.ascii_lower_str(t) == want { found = true } }
+        if !found { return false }
+    }
+    true
+}
+
+fn owned_game(owner_id: i64, game_slug: str) -> DevGameRow needs { sql.Db } fails { ApiErr } {
+    let found = try {
+        sql"SELECT id, slug, title, developer, description, drm_free, price_cents, os_support, discord_invite, discord_guild_id, discord_owner_role_id, discord_release_webhook, support_webhook, publisher_mldsa_pub_hex, owner_user_id FROM games WHERE slug = $game_slug"
+            .query_opt<DevGameRow>()?
+    } catch {
+        _ => fail api_err(500u16, "db_error", "game lookup failed")
+    }
+    let game = match move found {
+        .Some(g) => g,
+        .None => fail api_err(404u16, "not_found", "game not found"),
+    }
+    if game.owner_user_id != owner_id {
+        fail api_err(403u16, "forbidden", "only the game owner can do this")
+    }
+    game
+}
+
+pub fn list_dev_games(owner_id: i64) -> Vec<DevGameRes> needs { sql.Db } fails { ApiErr } {
+    let rows = try {
+        sql"SELECT id, slug, title, developer, description, drm_free, price_cents, os_support, discord_invite, discord_guild_id, discord_owner_role_id, discord_release_webhook, support_webhook, publisher_mldsa_pub_hex, owner_user_id FROM games WHERE owner_user_id = $owner_id ORDER BY id DESC"
+            .query_as<DevGameRow>()?
+    } catch {
+        _ => fail api_err(500u16, "db_error", "failed to list games")
+    }
+    let out = Vec.new<DevGameRes>()
+    for g in move rows {
+        let slug = g.slug.clone()
+        let adapter = try {
+            sql"SELECT checkout_url_template FROM payment_adapters WHERE game_slug = $slug".query_opt<AdapterTemplateRow>()?
+        } catch {
+            _ => fail api_err(500u16, "db_error", "adapter lookup failed")
+        }
+        let extras = game_extras(slug)?
+        match move adapter {
+            .Some(a) => out.push(DevGameRes { game: move g, checkout_url_template: a.checkout_url_template.clone(), webhook_secret_set: true, tags: extras.tags.clone(), media: extras.media.clone() }),
+            .None => out.push(DevGameRes { game: move g, checkout_url_template: "", webhook_secret_set: false, tags: extras.tags.clone(), media: extras.media.clone() }),
+        }
+    }
+    out
+}
+
+/// Replaces the editable fields of a listing. The slug and publisher key do not change here.
+pub fn update_game(owner_id: i64, game_slug: str, req: UpdateGameReq) -> DevGameRow needs { sql.Db } fails { ApiErr } {
+    let _ = owned_game(owner_id, game_slug)?
+    if req.title.is_empty() || req.developer.is_empty() {
+        fail api_err(400u16, "invalid_input", "title and developer are required")
+    }
+    if req.price_cents < 0i64 {
+        fail api_err(400u16, "invalid_input", "price_cents cannot be negative")
+    }
+    if !req.support_webhook.is_empty() && !req.support_webhook.starts_with("https://") {
+        fail api_err(400u16, "invalid_input", "support_webhook must be an https:// URL")
+    }
+    if req.tags.len() > 8u64 || req.media.len() > 12u64 {
+        fail api_err(400u16, "invalid_input", "at most 8 tags and 12 images")
+    }
+    for t in req.tags {
+        if t.trim().is_empty() || t.len() > 32u64 || t.contains(",") || t.contains("\n") {
+            fail api_err(400u16, "invalid_input", "a tag is 1 to 32 characters with no comma")
+        }
+    }
+    for m in req.media {
+        if !m.starts_with("https://") || m.len() > 500u64 || m.contains("\n") || m.contains(" ") {
+            fail api_err(400u16, "invalid_input", "images must be https:// addresses")
+        }
+    }
+    let tags_text = join_lines(req.tags, ",")
+    let media_text = join_lines(req.media, "\n")
+    try {
+        let _ = sql"INSERT INTO game_extras(game_slug, tags, media) VALUES($game_slug, $tags_text, $media_text) ON CONFLICT(game_slug) DO UPDATE SET tags = excluded.tags, media = excluded.media".exec()?
+    } catch {
+        _ => fail api_err(500u16, "db_error", "failed to save tags and images")
+    }
+    let title = req.title.clone()
+    let dev = req.developer.clone()
+    let desc = req.description.clone()
+    let drm_free = req.drm_free
+    let price = req.price_cents
+    let os_sup = req.os_support.clone()
+    let disc = req.discord_invite.clone()
+    let support = req.support_webhook.clone()
+    try {
+        sql"UPDATE games SET title = $title, developer = $dev, description = $desc, drm_free = $drm_free, price_cents = $price, os_support = $os_sup, discord_invite = $disc, support_webhook = $support WHERE slug = $game_slug AND owner_user_id = $owner_id RETURNING id, slug, title, developer, description, drm_free, price_cents, os_support, discord_invite, discord_guild_id, discord_owner_role_id, discord_release_webhook, support_webhook, publisher_mldsa_pub_hex, owner_user_id"
+            .returning_one<DevGameRow>()?
+    } catch {
+        _ => fail api_err(500u16, "db_error", "failed to update game")
+    }
+}
+
+/// Generates keys as one batch. The keys are kept so the batch can be exported until
+/// each key is redeemed; `redeem_keys` still holds only their hashes.
+pub fn create_key_batch(owner_id: i64, game_slug: str, count: u64) -> KeyBatchCreated needs { sql.Db, std.sys.Clock, pqcrypto.Crypto } fails { ApiErr } {
+    let made = generate_redeem_keys(owner_id, game_slug, count)?
+    let now = now_unix_secs()
+    let n = made.keys.len().to_i64()
+    let not_revoked = false
+    let batch = try {
+        sql"INSERT INTO redeem_key_batches(game_slug, created_by_user_id, key_count, created_at, revoked) VALUES($game_slug, $owner_id, $n, $now, $not_revoked) RETURNING id"
+            .returning_one<BatchIdRow>()?
+    } catch {
+        _ => fail api_err(500u16, "db_error", "failed to store key batch")
+    }
+    let batch_id = batch.id
+    for code in made.keys {
+        let code_bytes = std.bytes.of_str(code)
+        let code_hash = try {
+            pqcrypto.sha256_hex(code_bytes.view_of())?
+        } catch {
+            _ => fail api_err(500u16, "crypto_error", "key hash failed")
+        }
+        // Only the hash is kept. The keys themselves are returned once, below, and never again.
+        try {
+            let _ = sql"INSERT INTO redeem_key_batch_items(code_hash, batch_id) VALUES($code_hash, $batch_id)".exec()?
+        } catch {
+            _ => fail api_err(500u16, "db_error", "failed to store key batch item")
+        }
+    }
+    KeyBatchCreated { game_slug: game_slug.clone(), batch_id, keys: made.keys.clone() }
+}
+
+pub fn list_key_batches(owner_id: i64, game_slug: str) -> Vec<KeyBatchRow> needs { sql.Db } fails { ApiErr } {
+    let _ = owned_game(owner_id, game_slug)?
+    try {
+        sql"SELECT b.id AS id, b.game_slug AS game_slug, b.key_count AS key_count, (SELECT count(*) FROM redeem_key_batch_items i JOIN redeem_keys k ON k.code_hash = i.code_hash WHERE i.batch_id = b.id AND k.redeemed_by_user_id != 0) AS redeemed, b.created_at AS created_at, b.revoked AS revoked FROM redeem_key_batches b WHERE b.game_slug = $game_slug ORDER BY b.id DESC"
+            .query_as<KeyBatchRow>()?
+    } catch {
+        _ => fail api_err(500u16, "db_error", "failed to list key batches")
+    }
+}
+
+fn owned_batch(owner_id: i64, game_slug: str, batch_id: i64) needs { sql.Db } fails { ApiErr } {
+    let _ = owned_game(owner_id, game_slug)?
+    let found = try {
+        sql"SELECT id FROM redeem_key_batches WHERE id = $batch_id AND game_slug = $game_slug".query_opt<BatchIdRow>()?
+    } catch {
+        _ => fail api_err(500u16, "db_error", "batch lookup failed")
+    }
+    if found is .None {
+        fail api_err(404u16, "not_found", "key batch not found")
+    }
+}
+
+/// Keys are shown once, in the answer to the request that generated them, and the server
+/// keeps only their hashes. So there is nothing to export later: a developer who lost a
+/// batch revokes it and generates a new one.
+pub fn export_key_batch(owner_id: i64, game_slug: str, batch_id: i64) -> KeyBatchExport needs { sql.Db } fails { ApiErr } {
+    owned_batch(owner_id, game_slug, batch_id)?
+    fail api_err(410u16, "keys_shown_once", "Keys are shown only once, when the batch is generated. Revoke this batch and generate a new one if they were lost.")
+}
+
+/// Revokes every key of the batch that has not been redeemed. Redeemed keys keep working.
+pub fn revoke_key_batch(owner_id: i64, game_slug: str, batch_id: i64) -> OkMessage needs { sql.Db } fails { ApiErr } {
+    owned_batch(owner_id, game_slug, batch_id)?
+    let yes = true
+    try {
+        let _ = sql"UPDATE redeem_keys SET revoked = $yes WHERE redeemed_by_user_id = 0 AND code_hash IN (SELECT code_hash FROM redeem_key_batch_items WHERE batch_id = $batch_id)".exec()?
+        let _ = sql"UPDATE redeem_key_batches SET revoked = $yes WHERE id = $batch_id".exec()?
+    } catch {
+        _ => fail api_err(500u16, "db_error", "failed to revoke key batch")
+    }
+    OkMessage { ok: true, message: "batch revoked" }
+}
+
+pub fn discord_status(user: UserRow) -> DiscordStatusRes {
+    DiscordStatusRes { linked: !user.discord_id.is_empty(), discord_id: user.discord_id.clone() }
+}
+
+pub fn discord_disconnect(user_id: i64) -> OkMessage needs { sql.Db } fails { ApiErr } {
+    try {
+        let _ = sql"UPDATE users SET discord_id = '' WHERE id = $user_id".exec()?
+    } catch {
+        _ => fail api_err(500u16, "db_error", "failed to unlink discord")
+    }
+    OkMessage { ok: true, message: "discord unlinked" }
+}
+
+/// How many devices an account may have registered at once. The oldest is dropped beyond it.
+pub const MAX_DEVICES: i64 = 5i64
+
+@derive(sql.Row)
+struct DeviceRow {
+    fingerprint: str
+    kem_pub_hex: str
+}
+
+@derive(sql.Row)
+struct CountRow {
+    n: i64
+}
+
+/// Adds a device X25519MLKEM768 public key to an account, keeping earlier devices. The key's
+/// fingerprint is the SHA-256 of its bytes, lowercase hex. Returns the fingerprint.
+pub fn remember_device(user_id: i64, kem_pub_hex: str) -> str needs { sql.Db, std.sys.Clock, pqcrypto.Crypto } fails { ApiErr } {
+    let hex = kem_pub_hex.trim()
+    let bytes = try { pqcrypto.hex_decode(hex)? } catch { _ => fail api_err(400u16, "invalid_device_key", "device_kem_pub_hex must be hex") }
+    if bytes.len() != 1216u64 {
+        fail api_err(400u16, "invalid_device_key", "device_kem_pub_hex must be an X25519MLKEM768 public key (1216 bytes)")
+    }
+    let fp = try { pqcrypto.sha256_hex(bytes.view_of())? } catch { _ => fail api_err(500u16, "crypto_error", "fingerprint failed") }
+    // Milliseconds, so devices added close together still have an order.
+    let now = std.sys.Clock.wall().ns / 1000000i64
+    try {
+        let _ = sql"INSERT INTO user_devices(user_id, fingerprint, kem_pub_hex, created_at) VALUES($user_id, $fp, $hex, $now) ON CONFLICT(user_id, fingerprint) DO UPDATE SET created_at = excluded.created_at".exec()?
+        let count = sql"SELECT COUNT(*) AS n FROM user_devices WHERE user_id = $user_id".returning_one<CountRow>()?
+        if count.n > MAX_DEVICES {
+            let extra = count.n - MAX_DEVICES
+            let old = sql"SELECT fingerprint, kem_pub_hex FROM user_devices WHERE user_id = $user_id AND fingerprint != $fp ORDER BY created_at ASC, fingerprint ASC LIMIT $extra".query_as<DeviceRow>()?
+            for d in old {
+                let gone = d.fingerprint.clone()
+                let _ = sql"DELETE FROM user_devices WHERE user_id = $user_id AND fingerprint = $gone".exec()?
+            }
+        }
+    } catch {
+        _ => fail api_err(500u16, "db_error", "failed to save device key")
+    }
+    fp
+}
+
+/// The public key a grant should be wrapped for: the named device when `fingerprint` is
+/// given, else the account's most recently registered key.
+pub fn device_key_for(user: UserRow, fingerprint: str) -> str needs { sql.Db } fails { ApiErr } {
+    if fingerprint.is_empty() {
+        return user.device_kem_pub_hex.clone()
+    }
+    let uid = user.id
+    let found = try {
+        sql"SELECT fingerprint, kem_pub_hex FROM user_devices WHERE user_id = $uid AND fingerprint = $fingerprint".query_opt<DeviceRow>()?
+    } catch {
+        _ => fail api_err(500u16, "db_error", "device lookup failed")
+    }
+    match move found {
+        .Some(d) => d.kem_pub_hex.clone(),
+        .None => fail api_err(400u16, "missing_device_key", "this device is not registered with the account; register it via /api/auth/device-key"),
+    }
+}
+
+/// One payment webhook the server received for a game, and what it did with it. The body
+/// is not kept: only the event name it claimed, the HTTP status answered and a short result.
+@derive(std.Json, sql.Row, Eq, Show)
+pub struct WebhookDeliveryRow {
+    pub id: str
+    pub game_slug: str
+    pub received_at: i64
+    pub event_type: str
+    pub status: i64
+    pub result: str
+}
+
+@derive(std.Json)
+struct EventPeek {
+    event_type: str = ""
+}
+
+/// Records the outcome of one incoming payment webhook. Best effort: a failure to record
+/// never changes the answer given to the payment provider. Only the newest 200 per game stay.
+pub fn record_webhook_delivery(game_slug: str, raw_body: [u8], status: u16, result: str) needs { sql.Db, std.sys.Clock, pqcrypto.Crypto } {
+    let text = try { std.text.from_utf8_slice(raw_body)? } catch { _ => "" }
+    let claimed = try { std.json.decode<EventPeek>(text)?.event_type } catch { _ => "" }
+    // The name comes from an unverified body, so keep it short and plain.
+    let event = ""
+    for i in 0..claimed.len() {
+        if i >= 64u64 { break }
+        let b = claimed.byte(i)
+        let plain = (b >= 0x61u8 && b <= 0x7Au8) || (b >= 0x41u8 && b <= 0x5Au8) || (b >= 0x30u8 && b <= 0x39u8) || b == 0x2Eu8 || b == 0x5Fu8 || b == 0x2Du8
+        if plain { event.push(claimed[i..(i + 1u64)]) }
+    }
+    let id_bytes = try { pqcrypto.Crypto.random_bytes(12u64)? } catch { _ => return }
+    let id = pqcrypto.hex_encode(id_bytes.view_of())
+    let now = std.sys.Clock.wall().ns / 1000000000i64
+    let code = status.to_i64()
+    try {
+        let known = sql"SELECT COUNT(*) AS n FROM games WHERE slug = $game_slug".returning_one<CountRow>()?
+        if known.n == 0i64 { return }
+        let _ = sql"INSERT INTO webhook_deliveries(id, game_slug, received_at, event_type, status, result) VALUES($id, $game_slug, $now, $event, $code, $result)".exec()?
+        let _ = sql"DELETE FROM webhook_deliveries WHERE game_slug = $game_slug AND id NOT IN (SELECT id FROM webhook_deliveries WHERE game_slug = $game_slug ORDER BY received_at DESC, id DESC LIMIT 200)".exec()?
+    } catch {
+        _ => {}
+    }
+}
+
+pub fn list_webhook_deliveries(owner_id: i64, game_slug: str) -> Vec<WebhookDeliveryRow> needs { sql.Db } fails { ApiErr } {
+    let _ = owned_game(owner_id, game_slug)?
+    try {
+        sql"SELECT id, game_slug, received_at, event_type, status, result FROM webhook_deliveries WHERE game_slug = $game_slug ORDER BY received_at DESC, id DESC LIMIT 100".query_as<WebhookDeliveryRow>()?
+    } catch {
+        _ => fail api_err(500u16, "db_error", "failed to list webhook deliveries")
+    }
+}

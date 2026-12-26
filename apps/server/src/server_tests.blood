@@ -34,7 +34,7 @@ test "cloudflare r2 s3 sigv4 presigned url + local fallback" {
     provide { std.sys.Clock.Live, pqcrypto.Native, pqcrypto.OpenSsl } {
         assert format_amz_utc(0i64) == "19700101T000000Z"
         assert format_amz_utc(1798189200i64) == "20261225T090000Z"
-        provide { StaticConfig(test_r2_cfg(), test_discord_cfg()) } {
+        provide { StaticConfig(test_r2_cfg(), test_discord_cfg(), test_scan_cfg()) } {
             let res = presign_chunk("GET", "abcdef0123456789", 900u64)?
             assert res.backend == "r2"
             assert res.url.starts_with("https://acct123456.r2.cloudflarestorage.com/open-games-depots/objects/ab/abcdef0123456789?")
@@ -42,7 +42,7 @@ test "cloudflare r2 s3 sigv4 presigned url + local fallback" {
             assert res.url.contains("X-Amz-Signature=")
         }
         let empty_r2 = R2Config { account_id: "REPLACE_WITH_R2_ACCOUNT_ID", bucket: "b", access_key_id: "", secret_access_key: "" }
-        provide { StaticConfig(empty_r2, test_discord_cfg()) } {
+        provide { StaticConfig(empty_r2, test_discord_cfg(), test_scan_cfg()) } {
             let fallback = presign_chunk("GET", "abcdef0123456789", 900u64)?
             assert fallback.backend == "local"
             assert fallback.url == "/api/depot/chunks/abcdef0123456789"
@@ -57,6 +57,10 @@ test "mock postgres dialect schema and queries via sql.Recorder" {
     }
 }
 
+fn test_scan_cfg() -> ScanConfig {
+    ScanConfig { scanner_token: "scanner-token-0123456789", owner_may_scan: false }
+}
+
 test "full production backend flow: auth, expiry, rate limit, DRM per-buyer wrap, releases+scan, crash report, live discord oauth+bot" {
     provide { std.sys.Clock.Live, pqcrypto.Native, pqcrypto.OpenSsl, depot.MemStore, sql.sqlite.Memory, http.Client.Stub(.empty()) } {
         init_schema()?
@@ -69,7 +73,7 @@ test "full production backend flow: auth, expiry, rate limit, DRM per-buyer wrap
 
         provide {
             EphemeralAuthority(auth_kp.public_key, auth_kp.secret_key),
-            StaticConfig(test_r2_cfg(), test_discord_cfg()),
+            StaticConfig(test_r2_cfg(), test_discord_cfg(), test_scan_cfg()),
             TokenBucketRateLimit(move lim),
             OpenGamesApp
         } {
@@ -130,6 +134,25 @@ test "full production backend flow: auth, expiry, rate limit, DRM per-buyer wrap
             let _ = process_payment_webhook("starfall", .Some(pqcrypto.hex_encode(mac.view_of())), payload_bytes.view_of())?
             assert has_active_entitlement(buyer_auth.user.id, "starfall")?
 
+            // The delivery log keeps what arrived and how it was answered, not the body.
+            record_webhook_delivery("starfall", payload_bytes.view_of(), 200u16, "entitlement granted")
+            record_webhook_delivery("starfall", std.bytes.of_str(r#"{"event_type":"<script>x"}"#).view_of(), 401u16, "invalid_signature")
+            record_webhook_delivery("no-such-game", payload_bytes.view_of(), 404u16, "no_payment_adapter")
+            let log = list_webhook_deliveries(dev_id, "starfall")?
+            assert log.len() == 2u64
+            let seen_ok = false
+            let seen_bad = false
+            for d in log {
+                if d.status == 200i64 && d.event_type == "payment.succeeded" { seen_ok = true }
+                if d.status == 401i64 && d.event_type == "scriptx" && d.result == "invalid_signature" { seen_bad = true }
+            }
+            assert seen_ok && seen_bad
+            let not_owner = match try list_webhook_deliveries(buyer_auth.user.id, "starfall") {
+                .Ok(_) => false,
+                .Err(e) => e.status == 403u16 || e.status == 404u16,
+            }
+            assert not_owner
+
             // Verify ML-DSA-65 ticket signature
             let pid = buyer_auth.user.id
             let ent = sql"SELECT id, game_slug, user_id, rail, external_ref, active, issued_at, ticket_json, ticket_sig_hex FROM entitlements WHERE user_id = $pid AND game_slug = 'starfall'"
@@ -145,7 +168,42 @@ test "full production backend flow: auth, expiry, rate limit, DRM per-buyer wrap
                 depot_key_hex: pqcrypto.hex_encode(raw_depot_key.view_of())
                 salt_hex: pqcrypto.hex_encode(raw_salt.view_of())
             })?
-            let grant = issue_buyer_drm_grant(me, "starfall", "main", "1.0.0")?
+            // A second device joins the account; each device gets a grant only it can open.
+            let laptop = pqcrypto.Crypto.hybrid_kem_keygen()?
+            let first_fp = pqcrypto.sha256_hex(buyer_kem.public_key.view_of())?
+            let laptop_fp = remember_device(me.id, pqcrypto.hex_encode(laptop.public_key.view_of()))?
+            assert laptop_fp != first_fp
+            let laptop_grant = issue_buyer_drm_grant(me, "starfall", "main", "1.0.0", laptop_fp)?
+            let laptop_ss = pqcrypto.Crypto.hybrid_kem_decap(laptop.secret_key.view_of(), pqcrypto.hex_decode(laptop_grant.kem_ciphertext_hex)?.view_of())?
+            let laptop_wrap = pqcrypto.Crypto.sha256(laptop_ss.view_of())?
+            let laptop_key = pqcrypto.Crypto.aes256gcm_decrypt(laptop_wrap.view_of(), pqcrypto.hex_decode(laptop_grant.wrap_nonce_hex)?.view_of(), std.bytes.of_str("og-drm-grant-v1:starfall:1.0.0").view_of(), pqcrypto.hex_decode(laptop_grant.wrapped_depot_key_hex)?.view_of())?
+            assert laptop_key == raw_depot_key
+            let unknown_device = match try issue_buyer_drm_grant(me, "starfall", "main", "1.0.0", "00ff") {
+                .Ok(_) => false,
+                .Err(e) => e.status == 400u16,
+            }
+            assert unknown_device
+            let junk_key = match try remember_device(me.id, "abcd") {
+                .Ok(_) => false,
+                .Err(e) => e.status == 400u16,
+            }
+            assert junk_key
+            // Only the newest few devices are kept.
+            for _ in 0..5u64 {
+                let extra = pqcrypto.Crypto.hybrid_kem_keygen()?
+                let _ = remember_device(me.id, pqcrypto.hex_encode(extra.public_key.view_of()))?
+            }
+            let my_id = me.id
+            let kept = sql"SELECT COUNT(*) AS n FROM user_devices WHERE user_id = $my_id".returning_one<CountRow>()?
+            assert kept.n == MAX_DEVICES
+            // The first device was the oldest, so it was dropped and must register again.
+            let dropped = match try issue_buyer_drm_grant(me, "starfall", "main", "1.0.0", first_fp) {
+                .Ok(_) => false,
+                .Err(e) => e.status == 400u16,
+            }
+            assert dropped
+            assert remember_device(me.id, pqcrypto.hex_encode(buyer_kem.public_key.view_of()))? == first_fp
+            let grant = issue_buyer_drm_grant(me, "starfall", "main", "1.0.0", first_fp)?
             let ct = pqcrypto.hex_decode(grant.kem_ciphertext_hex)?
             let nonce = pqcrypto.hex_decode(grant.wrap_nonce_hex)?
             let wrapped = pqcrypto.hex_decode(grant.wrapped_depot_key_hex)?
@@ -173,7 +231,20 @@ test "full production backend flow: auth, expiry, rate limit, DRM per-buyer wrap
             }
             assert blocked_unscanned
 
-            let scanned = scan_release(dev_id, "starfall", "main", "1.0.0", ScanResultReq { clean: true, summary: "clamav+binfmt clean" })?
+            // A developer's own session cannot record a scan; the scanning service's token can.
+            let dev_refused = match try scan_caller(.Some(dev_auth.token.clone())) {
+                .Ok(_) => false,
+                .Err(e) => e.status == 403u16,
+            }
+            assert dev_refused
+            let wrong_token = match try scan_caller(.Some("scanner-token-0123456780")) {
+                .Ok(_) => false,
+                .Err(e) => e.status == 401u16,
+            }
+            assert wrong_token
+            let scanner = scan_caller(.Some("scanner-token-0123456789"))?
+            assert scanner == 0i64
+            let scanned = scan_release(scanner, "starfall", "main", "1.0.0", ScanResultReq { clean: true, summary: "clamav+binfmt clean" })?
             assert scanned.scan_status == "clean"
             http.ClientStubCtrl.on_post("/api/webhooks/release", 204u16, "")
             let pub_rel = publish_release(dev_id, "starfall", "main", "1.0.0", PublishReleaseReq { changelog: "Initial release!" })?
@@ -201,6 +272,103 @@ test "full production backend flow: auth, expiry, rate limit, DRM per-buyer wrap
             let synced = sync_discord_owner_roles(linked)?
             assert synced.grants.len() == 1u64
             assert synced.live_applied == 1u64
+        }
+    }
+}
+
+test "developer portal: my games, listing edit, key batches, discord status" {
+    provide { std.sys.Clock.Live, pqcrypto.Native, pqcrypto.OpenSsl, sql.sqlite.Memory } {
+        init_schema()?
+        let auth_kp = pqcrypto.Crypto.mldsa65_keygen()?
+        provide { EphemeralAuthority(auth_kp.public_key, auth_kp.secret_key) } {
+            let dev = register_user(RegisterReq { username: "dev", email: "dev@example.com", password: "supersecretpassword" })?
+            let other = register_user(RegisterReq { username: "other", email: "other@example.com", password: "supersecretpassword" })?
+            let dev_id = dev.user.id
+            let other_id = other.user.id
+            let _ = sql"INSERT INTO games(slug, title, developer, owner_user_id) VALUES('kiln', 'Kiln', 'Dev', $dev_id)".exec()?
+            let _ = sql"INSERT INTO games(slug, title, developer, owner_user_id) VALUES('theirs', 'Theirs', 'Other', $other_id)".exec()?
+
+            // My games lists only what I own, with owner-only settings and no secret.
+            let mine = list_dev_games(dev_id)?
+            assert mine.len() == 1u64 && mine[0].game.slug == "kiln" && !mine[0].webhook_secret_set
+            let _ = configure_payment_adapter(dev_id, "kiln", ConfigureWebhookReq { provider: "external", checkout_url_template: "https://pay.example/{intent_id}", webhook_secret: "whsec_12345678" })?
+            let mine2 = list_dev_games(dev_id)?
+            assert mine2[0].webhook_secret_set && mine2[0].checkout_url_template == "https://pay.example/{intent_id}"
+
+            // Editing a listing: owner only, validated.
+            let edited = update_game(dev_id, "kiln", UpdateGameReq { title: "Kiln Deluxe", developer: "Dev", price_cents: 500i64, os_support: "linux", support_webhook: "https://hooks.example/bugs" })?
+            assert edited.title == "Kiln Deluxe" && edited.price_cents == 500i64 && edited.support_webhook == "https://hooks.example/bugs"
+            let not_owner = match try update_game(other_id, "kiln", UpdateGameReq { title: "x", developer: "y" }) {
+                .Ok(_) => false,
+                .Err(e) => e.status == 403u16,
+            }
+            assert not_owner
+            let bad_hook = match try update_game(dev_id, "kiln", UpdateGameReq { title: "x", developer: "y", support_webhook: "http://plain.example" }) {
+                .Ok(_) => false,
+                .Err(e) => e.status == 400u16,
+            }
+            assert bad_hook
+
+            // Tags and images are saved with the listing and shown in the catalogue.
+            let _ = update_game(dev_id, "kiln", UpdateGameReq { title: "Kiln Deluxe", developer: "Dev", os_support: "linux", tags: ["Cozy", "Roguelike"], media: ["https://img.example/cover.jpg", "https://img.example/shot1.jpg"] })?
+            assert list_dev_games(dev_id)?[0].tags.len() == 2u64
+            let bad_media = match try update_game(dev_id, "kiln", UpdateGameReq { title: "x", developer: "y", media: ["http://img.example/a.jpg"] }) {
+                .Ok(_) => false,
+                .Err(e) => e.status == 400u16,
+            }
+            assert bad_media
+            let kiln_row = sql"SELECT id, slug, title, developer, description, drm_free, price_cents, os_support, discord_invite, publisher_mldsa_pub_hex, owner_user_id FROM games WHERE slug = 'kiln'".returning_one<GameRow>()?
+            let before = listing_of(kiln_row)?
+            assert before.tags.len() == 2u64 && before.media[0] == "https://img.example/cover.jpg" && before.latest_version == "" && before.installed_bytes == 0i64
+            assert listing_matches(before, "linux", "free", "cozy")
+            assert !listing_matches(before, "windows", "", "") && !listing_matches(before, "", "paid", "") && !listing_matches(before, "", "", "horror")
+            // Sizes and the latest version appear once a build is published, not before.
+            record_uploaded_release("kiln", "main", "1.0.0", depot.DepotManifest { schema_version: 1u64, game_slug: "kiln", channel: "main", version: "1.0.0", drm: core.DrmMode.DrmFree, total_raw_bytes: 3024u64, total_stored_bytes: 51u64, drm_envelope: .None, files: Vec.new<depot.FileEntry>() })?
+            assert listing_of(kiln_row)?.latest_version == ""
+            let yes = true
+            let _ = sql"UPDATE releases SET published = $yes, scan_status = 'clean' WHERE game_slug = 'kiln'".exec()?
+            let after = listing_of(kiln_row)?
+            assert after.latest_version == "1.0.0" && after.installed_bytes == 3024i64 && after.download_bytes == 51i64
+
+            // Key batches: generate, list, redeem one, revoke.
+            let made = create_key_batch(dev_id, "kiln", 3u64)?
+            assert made.keys.len() == 3u64
+            let batches = list_key_batches(dev_id, "kiln")?
+            assert batches.len() == 1u64 && batches[0].key_count == 3i64 && batches[0].redeemed == 0i64 && !batches[0].revoked
+            assert canonical_redeem_code("  og-AB12-cd34-EF56-7890 ") == "OG-ab12-cd34-ef56-7890"
+            // Typed in capitals, as the web store's redeem box sends it.
+            let ent = redeem_key(other_id, std.text.ascii_upper_str(made.keys[0]))?
+            assert ent.active
+            assert list_key_batches(dev_id, "kiln")?[0].redeemed == 1i64
+            // Keys are shown once: nothing readable is stored, so a later export is refused.
+            let export_gone = match try export_key_batch(dev_id, "kiln", made.batch_id) {
+                .Ok(_) => false,
+                .Err(e) => e.status == 410u16,
+            }
+            assert export_gone
+            let foreign = match try export_key_batch(other_id, "kiln", made.batch_id) {
+                .Ok(_) => false,
+                .Err(e) => e.status == 403u16,
+            }
+            assert foreign
+            let _ = revoke_key_batch(dev_id, "kiln", made.batch_id)?
+            assert list_key_batches(dev_id, "kiln")?[0].revoked
+            let revoked_refused = match try redeem_key(dev_id, made.keys[1]) {
+                .Ok(_) => false,
+                .Err(e) => e.status == 409u16,
+            }
+            assert revoked_refused
+            // The key redeemed before the revoke still stands.
+            assert has_active_entitlement(other_id, "kiln")?
+
+            // Discord status and disconnect.
+            assert !discord_status(dev.user).linked
+            let _ = sql"UPDATE users SET discord_id = 'd123' WHERE id = $dev_id".exec()?
+            let me = require_user(.Some(dev.token.clone()))?
+            assert discord_status(me).linked
+            let _ = discord_disconnect(dev_id)?
+            let me2 = require_user(.Some(dev.token.clone()))?
+            assert !discord_status(me2).linked
         }
     }
 }

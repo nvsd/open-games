@@ -1,0 +1,174 @@
+/// Storefront pages: browse and search, the game page, redeem and checkout return.
+namespace og.web
+
+/// `POST /g/{slug}/claim`: `POST /api/entitlements/claim-free`.
+pub fn claim_action(ctx: Ctx, slug: str) -> http.Response needs { Backend } {
+    let back: str = "/g/${enc(slug)}"
+    if ctx.user is .None { return need_login(back) }
+    Backend.claim_free(ctx.token, slug) catch {
+        ApiError { message, .. } => return redirect_note(back, "err", message)
+    }
+    redirect_note(back, "ok", "Added to your library.")
+}
+
+/// A checkout URL is followed only when it is HTTPS, or the mock's own checkout page.
+pub fn safe_checkout_url(url: str, mock: bool) -> bool {
+    if url.starts_with("https://") && url.len() > 8 { return true }
+    mock && url.starts_with("/mock/checkout?intent=")
+}
+
+/// `POST /g/{slug}/buy`: `POST /api/checkout/intent`, then on to the developer's checkout.
+pub fn buy_action(ctx: Ctx, slug: str) -> http.Response needs { Backend } {
+    let back: str = "/g/${enc(slug)}"
+    if ctx.user is .None { return need_login(back) }
+    let intent: CheckoutIntent = Backend.checkout_intent(ctx.token, slug) catch {
+        ApiError { message, .. } => return redirect_note(back, "err", message)
+    }
+    if !safe_checkout_url(intent.checkout_url, ctx.mock) {
+        return redirect_note(back, "err", "The developer's checkout address is not a secure link, so it was not opened.")
+    }
+    redirect(intent.checkout_url)
+}
+
+/// `POST /g/{slug}/review`: `POST /api/games/{slug}/reviews`.
+pub fn review_action(ctx: Ctx, req: http.Request, slug: str) -> http.Response needs { Backend } {
+    let back: str = "/g/${enc(slug)}"
+    if ctx.user is .None { return need_login(back) }
+    let form: Vec<(str, str)> = form_of(req)
+    Backend.post_review(ctx.token, slug, field(form, "recommend") != "0", field(form, "body")) catch {
+        ApiError { message, .. } => return redirect_note(back, "err", message)
+    }
+    redirect_note(back, "ok", "Your review is saved.")
+}
+
+/// A compact game row: art, title, a line under it, and `aside` on the right.
+pub fn game_row(g: Game, under: str, aside: str) -> str {
+    "<div class='card og-grow-row'><a class='og-art og-art--sm' href='/g/${enc(g.slug)}' aria-label='${esc(g.title)}' style='${art_style(g)}'></a><div class='og-result__main'>${under}</div>${aside}</div>"
+}
+
+priv fn step(state: str, last: bool, label: str, note: str) -> str {
+    let mark: str = if state == "done" { "<span class='i i-check i--sm' aria-hidden='true'></span>" } else if state == "failed" { "<span class='i i-close i--sm' aria-hidden='true'></span>" } else { "" }
+    let line: str = if last { "" } else { "<span class='og-vstep__line' aria-hidden='true'></span>" }
+    "<li class='og-vstep' data-state='${state}'><div class='og-vstep__rail'><span class='og-vstep__dot'>${mark}</span>${line}</div><div class='og-vstep__text'><div class='og-vstep__label'>${label}</div><div class='t-small muted'>${note}</div></div></li>"
+}
+
+/// `/checkout/return?intent=...`: shows the intent and refreshes itself while it is pending.
+pub fn checkout_return_page(ctx: Ctx, req: http.Request) -> http.Response needs { Backend } {
+    let id: str = query(req, "intent")
+    let here: str = "/checkout/return?intent=${enc(id)}"
+    if ctx.user is .None { return need_login(here) }
+    if id.len() == 0 {
+        let none: str = "<div class='og-form-page'><div><h1 class='og-h1'>No checkout to show</h1><p class='muted og-sub'>This page is where a developer's checkout sends you back. Start from a game's page to buy it.</p></div><div class='og-two-btn'><a class='btn btn--primary btn--xl' href='/'>Back to store</a><a class='btn btn--xl' href='/library'>Go to library</a></div></div>"
+        return html(200, shell(ctx, "Checkout", "/", "", none))
+    }
+    let intent: CheckoutIntent = Backend.intent(ctx.token, id) catch {
+        ApiError { status, message } => return error_page(ctx, status, message)
+    }
+    let g: Game = Backend.game(intent.slug) catch {
+        ApiError { .. } => Game { slug: intent.slug.clone(), title: intent.slug.clone() }
+    }
+    let slug: str = enc(intent.slug)
+    let dev: str = if g.developer.len() > 0 { esc(g.developer) } else { "the developer" }
+    let head: str = ""
+    let title: str = "Waiting for the developer"
+    let sub: str = "${dev} is confirming your payment. This page checks again every few seconds."
+    let steps: str = ""
+    let actions: str = ""
+    if intent.status == "active" {
+        title = "It's in your library"
+        sub = "${dev} confirmed the payment and ${esc(g.title)} was added to your account."
+        steps = "${step("done", false, "Paid on the developer's site", "Open Games never sees your card details.")}${step("done", false, "Payment confirmed", "${dev} told Open Games the payment went through.")}${step("done", true, "Added to your library", "Ready to install.")}"
+        actions = "<a class='btn btn--primary btn--xl' href='opengames://install/${slug}'>Install</a><a class='btn btn--xl' href='/library'>Go to library</a>"
+    } else if intent.status == "failed" {
+        title = "Checkout not completed"
+        sub = "${dev} reported that this payment was cancelled or did not go through. You have not been charged by Open Games."
+        steps = "${step("done", false, "Sent to the developer's checkout", "The payment page belongs to ${dev}.")}${step("failed", false, "Payment did not complete", "Cancelled, declined or expired.")}${step("todo", true, "Added to your library", "Nothing was added.")}"
+        actions = "<a class='btn btn--primary btn--xl' href='/g/${slug}'><span class='truncate'>Back to ${esc(g.title)}</span></a><a class='btn btn--xl' href='/'>Back to store</a>"
+    } else {
+        head = "<meta http-equiv='refresh' content='3'>"
+        steps = "${step("done", false, "Sent to the developer's checkout", "The payment page belongs to ${dev}.")}${step("busy", false, "Waiting for confirmation", "Usually a few seconds after you pay.")}${step("todo", true, "Added to your library", "Happens as soon as the payment is confirmed.")}"
+        actions = "<a class='btn btn--primary btn--xl' href='${here}'>Check again</a><a class='btn btn--xl' href='/g/${slug}'>I cancelled</a>"
+    }
+    let s: str = "<div class='og-form-page'><div><h1 class='og-h1'>${title}</h1><p class='muted og-sub'>${sub}</p></div><section class='tray' aria-live='polite'>"
+    s.push(game_row(g, "<div class='og-title'>${esc(g.title)}</div><div class='t-small muted truncate'>${esc(g.developer)}</div><div class='mono og-row-price'>${money(g.price_cents)}</div>", "<span class='mono muted t-caption og-row-code'>${esc(intent.id)}</span>"))
+    s.push("<ol class='card og-vsteps'>${steps}</ol><div class='og-two-btn'>${actions}</div></section>")
+    s.push("<p class='t-small muted'>Paid the developer but nothing here after a few minutes? Contact ${dev} with the code above.</p></div>")
+    html(200, shell(ctx, "Checkout", "/", head, s))
+}
+
+/// A typed key tidied for the API: trimmed and upper-cased.
+pub fn tidy_key(raw: str) -> str {
+    std.text.ascii_upper_str(raw.trim())
+}
+
+/// `/redeem`: the key form with its hint and error states, and the result once accepted.
+pub fn redeem_page(ctx: Ctx, req: http.Request) -> http.Response needs { Backend } {
+    let added: str = query(req, "added")
+    let s: str = "<div class='og-form-page'><div><h1 class='og-h1'>Redeem a key</h1><p class='muted og-sub'>Keys come from a developer, a bundle or a giveaway. Each key works once.</p></div>"
+    if added.len() > 0 {
+        let g: Game = Backend.game(added) catch {
+            ApiError { .. } => Game { slug: added.clone(), title: added.clone() }
+        }
+        s.push("<section class='tray' aria-live='polite'>")
+        s.push(game_row(g, "<div>${badge("active", "Added to your library")}</div><div class='og-title og-row-title'>${esc(g.title)}</div><div class='t-small muted truncate'>${esc(g.developer)} · ${drm_label(g.drm_mode)}</div>", ""))
+        s.push("<div class='og-two-btn'><a class='btn btn--primary btn--xl' href='opengames://install/${enc(added)}'>Install</a><a class='btn btn--xl' href='/library'>Go to library</a></div></section><p class='t-small muted'>Have another key? <a href='/redeem'>Redeem another</a>.</p></div>")
+        return html(200, shell(ctx, "Redeem a key", "/redeem", "", s))
+    }
+    let err: str = query(req, "err")
+    let invalid: str = if err.len() > 0 { " aria-invalid='true' aria-describedby='key-msg'" } else { " aria-describedby='key-msg'" }
+    s.push("<form class='tray' action='/redeem' method='post'><div class='card og-keycard'><label class='eyebrow' for='key'><span class='dot dot--violet'></span>Game key</label><input class='input input--mono og-keyfield' id='key' name='key' value='${esc(query(req, "key"))}' required autofocus maxlength='64' autocomplete='off' autocapitalize='characters' spellcheck='false' placeholder='XXXXX-XXXXX-XXXXX'${invalid}>")
+    if err.len() > 0 {
+        s.push("<div class='og-err' id='key-msg' role='alert'><span class='dot dot--danger'></span><span>${esc(err)} Check for swapped letters like O and 0.</span></div>")
+    } else if ctx.user is .None {
+        s.push("<div class='t-small muted' id='key-msg'>You will be asked to sign in before the key is used.</div>")
+    } else {
+        s.push("<div class='t-small muted' id='key-msg'>Type it as printed. Lower-case letters are fine.</div>")
+    }
+    s.push("</div><div class='og-two-btn'><button class='btn btn--primary btn--xl' type='submit'>Redeem</button><a class='btn btn--xl' href='/'>Back to store</a></div></form>")
+    if ctx.mock { s.push("<p class='t-small muted'>Mock key: <span class='mono'>MOCK-KILN-0001</span>. Anything else shows the error state.</p>") }
+    s.push("</div>")
+    html(200, shell(ctx, "Redeem a key", "/redeem", "", s))
+}
+
+/// `POST /redeem`: `POST /api/entitlements/redeem`.
+pub fn redeem_action(ctx: Ctx, req: http.Request) -> http.Response needs { Backend } {
+    if ctx.user is .None { return need_login("/redeem") }
+    let form: Vec<(str, str)> = form_of(req)
+    let key: str = tidy_key(field(form, "key"))
+    if key.len() == 0 { return redirect_note("/redeem", "err", "Enter a key first.") }
+    let got: Entitlement = Backend.redeem(ctx.token, key) catch {
+        ApiError { message, .. } => return redirect("/redeem?key=${enc(key)}&err=${enc(message)}")
+    }
+    redirect("/redeem?added=${enc(got.slug)}")
+}
+
+/// MOCK ONLY. Stands in for a developer's external checkout page.
+pub fn mock_checkout_page(ctx: Ctx, req: http.Request) -> http.Response {
+    if !ctx.mock { return error_page(ctx, 404, "Not found.") }
+    let id: str = query(req, "intent")
+    let s: str = "<section class='tray og-narrow'><div class='tray__head'>${eyebrow("warn", "Mock developer checkout")}<span class='mono muted'>${esc(id)}</span></div><div class='card og-stack'><h1 class='t-heading'>This stands in for the developer's payment page</h1><p class='muted'>No money moves. Choose how the pretend payment ends.</p></div>"
+    s.push("<form class='tray__foot og-actions' action='/mock/checkout' method='post'><input type='hidden' name='intent' value='${esc(id)}'><button class='btn btn--block' type='submit' name='paid' value='0'>Fail the payment</button><button class='btn btn--primary btn--block' type='submit' name='paid' value='1'>Pay (pretend)</button></form></section>")
+    html(200, shell(ctx, "Mock checkout", "/", "", s))
+}
+
+pub fn mock_checkout_action(ctx: Ctx, req: http.Request) -> http.Response needs { Backend } {
+    if !ctx.mock { return error_page(ctx, 404, "Not found.") }
+    let form: Vec<(str, str)> = form_of(req)
+    let id: str = field(form, "intent")
+    Backend.mock_settle(id, field(form, "paid") == "1") catch {
+        ApiError { status, message } => return error_page(ctx, status, message)
+    }
+    redirect("/checkout/return?intent=${enc(id)}")
+}
+
+test "only secure or mock checkout links are followed" {
+    assert safe_checkout_url("https://pay.example/x", false)
+    assert !safe_checkout_url("http://pay.example/x", false)
+    assert !safe_checkout_url("javascript:alert(1)", true)
+    assert safe_checkout_url("/mock/checkout?intent=a", true)
+    assert !safe_checkout_url("/mock/checkout?intent=a", false)
+}
+
+test "keys are trimmed and upper-cased before they are sent" {
+    assert tidy_key("  mock-kiln-0001 ") == "MOCK-KILN-0001"
+}

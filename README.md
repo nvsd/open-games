@@ -19,8 +19,10 @@ An open-source, **0%-developer-cut** Steam replacement built end-to-end in [Bloo
 - [`pkg/depot_http`](pkg/depot_http) — Remote HTTP `depot.ChunkStore` client for talking to `apps/server` or any compatible depot/R2 broker.
 - [`pkg/sdk`](pkg/sdk) — C-ABI shared library (`libopengames`) + generated C header (`opengames.h`) for offline `ML-DSA-65` entitlement verification from any game engine (Unreal, Unity, Godot, C++, Rust, Blood).
 - [`apps/cli`](apps/cli) — `og` developer & power-user CLI (`keygen`, `inspect`, `push`, `install`, `verify`) supporting both local (`--store`) and remote (`--remote` + `--token`) depots.
-- [`apps/server`](apps/server) — All-Blood HTTP API server: auth (PBKDF2-SHA256 + bearer sessions + device `X25519MLKEM768` keys), catalog & verified-owner reviews, ML-DSA-65 signed entitlements, Model B payments (Free/PWYW, single-use redeem keys, HMAC-SHA256 external payment webhooks with refund revocation), HTTP depot/chunk broker (`HEAD`/`PUT`/`GET`), and Discord owner role-sync.
-- [`apps/launcher`](apps/launcher) — Native GPU desktop launcher built with Blood `pkg/ui`.
+- [`apps/server`](apps/server) — All-Blood HTTP API server: auth (PBKDF2-SHA256 + bearer sessions + device `X25519MLKEM768` keys), catalog & verified-owner reviews, ML-DSA-65 signed entitlements, Model B payments (Free/PWYW, single-use redeem keys, HMAC-SHA256 external payment webhooks with refund revocation), HTTP depot/chunk broker (`HEAD`/`PUT`/`GET`), Discord owner role-sync, and developer portal endpoints (my games, listing edits, redeem key batches).
+- [`apps/launcher`](apps/launcher) — Native GPU desktop launcher built with Blood `pkg/ui` (Store, Library, Downloads, Settings). Runs on a sample catalog until it is connected to `apps/server`.
+- [`apps/launcher-engine`](apps/launcher-engine) — `og_engine`: download queue, install/update/repair planning, `opengames://` handling, launching and crash capture, HTTPS through libcurl/WinHTTP. Still uses a provisional manifest format; to be switched to `pkg/depot`.
+- [`apps/web`](apps/web) — Server-rendered web store, account pages and developer portal (`/dev`), no JavaScript. Runs on mock data by default; set `OG_API_URL=http://127.0.0.1:8080` to use `apps/server`.
 
 ## Development
 
@@ -33,6 +35,7 @@ blood test
 blood build cli.main -o target/og
 blood build server.main -o target/og-server
 blood build launcher.main -o target/og-launcher
+blood build og.web.main -o target/og-web
 blood build sdk --emit cdylib --emit-header target/opengames.h -o target/libopengames.dylib
 ```
 
@@ -63,6 +66,14 @@ Optional 1Password / `.env` integrations:
 ./target/og install ./installed --store ./store --game my-game --pub-key ./keys/publisher.mldsa65.pub
 ./target/og verify ./installed --store ./store --game my-game --pub-key ./keys/publisher.mldsa65.pub
 ```
+
+## Server settings worth knowing
+
+- `OG_SCANNER_TOKEN`: bearer token of the service that records malware scan results (`POST /api/dev/games/{slug}/releases/{channel}/{version}/scan`). A developer's own session is refused, so nobody can mark their own build clean. At least 16 characters.
+- `OG_OWNER_MAY_SCAN=1`: development only. Lets a game's owner record the scan result when no scanning service is set up.
+- Discord accounts are linked only through Discord's own sign-in (`/api/discord/oauth-url`, then `/api/discord/callback`). `POST /api/discord/connect`, which took an ID from the client, now answers 410.
+- Redeem keys are returned once, when a batch is generated. Only hashes are stored.
+- An account can register up to five device keys for licensed builds; `drm-grant?device=<sha256 of the public key>` picks one.
 
 ## License
 

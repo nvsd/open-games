@@ -1,0 +1,209 @@
+/// Window frame: top bar with navigation and the page switch (COMPONENTS.md "App shell").
+namespace launcher
+
+/// One item of the segmented top navigation.
+priv fn nav_item(mut v: ui.View<Msg>, key: str, label: str, ic: Icon, page: Page, count: u64, s: State, t: Tok) {
+    // A game page or Redeem belongs to the view it was opened from.
+    let at = if s.page == .Game { if s.prev == .Game { Page.Store } else { s.prev } } else if s.page == .Redeem { Page.Store } else { s.page }
+    let current = at == page
+    let st = if current {
+        v.style(ui.Style { bg: .Some(if s.dark { t.border_strong } else { t.surface }), radius: 7.0, pad: ui.Insets.xy(10.0, 0.0), shadow_blur: 2.0, shadow_dy: 1.0, shadow_alpha: 0.08 })
+    } else {
+        v.style(ui.Style { hover_bg: .Some(t.hover), radius: 7.0, pad: ui.Insets.xy(10.0, 0.0) })
+    }
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(30.0), gap: 6.0, align: .Center, style: st }) { mut v =>
+        v.on_click(Msg.Go(page))
+        v.describe(0u8, label)
+        icon(mut v, "i", ic, 16.0, if current { t.text } else { t.text2 })
+        txt(mut v, "l", label, 13.0, if current { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, if current { t.text } else { t.text2 })
+        if count > 0 { txt(mut v, "n", "${count}", 12.0, ui.FACE_TABULAR_MONO, t.text3) }
+    }
+}
+
+/// Top bar: brand, navigation, search and status. There is no sidebar.
+priv fn titlebar(s: State, t: Tok, mut v: ui.View<Msg>) {
+    let e = s.eng
+    let signed_in = e.user.len() > 0
+    v.row("bar", ui.Box { h: .Fixed(56.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0), style: v.style(ui.Style { bg: .Some(t.canvas) }) }) { mut v =>
+        // On macOS the close, minimise and zoom buttons sit over the bar's left end.
+        if std.os.target() is .MacOs { v.spacer("lights", .Fixed(64.0), .Fixed(1.0)) }
+        tile(mut v, "mark", 2, 24.0)
+        txt(mut v, "brand", "Open Games", 15.0, ui.FACE_MEDIUM, t.text)
+        v.spacer("g1", .Fixed(8.0), .Fixed(1.0))
+        v.row("nav", ui.Box { w: .Hug, gap: 2.0, align: .Center, style: v.style(ui.Style { bg: .Some(t.sunken), radius: 10.0, pad: ui.Insets.all(3.0) }) }) { mut v =>
+            nav_item(mut v, "home", "Home", .Home, .Home, 0, s, t)
+            nav_item(mut v, "store", "Store", .Store, .Store, 0, s, t)
+            nav_item(mut v, "library", "Library", .Library, .Library, if signed_in { e.owned() } else { 0 }, s, t)
+            nav_item(mut v, "downloads", "Downloads", .Download, .Downloads, if signed_in { e.count(.Downloading) + e.count(.Queued) } else { 0 }, s, t)
+        }
+        if s.page == .Game { icon_button(mut v, "back", .Back, false, t, Msg.Back) }
+        v.space()
+        let field = v.style(ui.Style { bg: .Some(t.surface), border_w: 1.0, border: .Some(t.border), radius: 10.0, pad: ui.Insets.xy(10.0, 0.0) })
+        v.row("search", ui.Box { w: .Fixed(320.0), h: .Fixed(34.0), gap: 8.0, align: .Center, style: field }) { mut v =>
+            icon(mut v, "i", .Search, 16.0, t.text3)
+            let inner = v.style(ui.Style { color: .Some(if s.query.len() == 0 { t.text3 } else { t.text }), bg: .Some(t.surface) })
+            v.field("q", "Search games", s.query, ui.FieldSpec { h: .Fixed(28.0), font: .Some(ui.Font.sized(14.0, ui.FACE_REGULAR)), style: inner }) { move value => Msg.Search { value: move value } }
+            kbd(mut v, "kbd", "${mod_key()} K", t)
+        }
+        if e.offline_mode { badge(mut v, "off", "Offline", t.idle, t) }
+        if signed_in && !e.offline_mode && e.active() is .Some(i) {
+            let pill = v.style(ui.Style { bg: .Some(t.surface), hover_bg: .Some(t.hover), border_w: 1.0, border: .Some(t.border), corners: .Capsule, pad: ui.Insets.xy(12.0, 0.0) })
+            v.row("dl", ui.Box { w: .Hug, h: .Fixed(32.0), gap: 8.0, align: .Center, style: pill }) { mut v =>
+                v.on_click(Msg.Go(.Downloads))
+                icon(mut v, "i", .Download, 16.0, t.text2)
+                txt(mut v, "pct", "${e.games[i].progress / 10}%", 12.0, ui.FACE_TABULAR_MONO, t.text)
+            }
+        }
+        icon_button(mut v, "theme", .Sun, false, t, Msg.ToggleDark)
+        icon_button(mut v, "settings", .Settings, s.page != .Settings, t, Msg.Go(.Settings))
+        if signed_in {
+            v.row("acct", ui.Box { w: .Hug, h: .Fixed(32.0), gap: 8.0, align: .Center, style: v.style(ui.Style { hover_bg: .Some(t.hover), radius: 10.0, pad: ui.Insets.xy(8.0, 0.0) }) }) { mut v =>
+                v.on_click(Msg.AccountMenu)
+                v.describe(0u8, "Account")
+                tile(mut v, "tile", 5, 20.0)
+                txt(mut v, "name", e.user, 13.0, ui.FACE_MEDIUM, t.text)
+                icon(mut v, "chev", .UpDown, 14.0, t.text3)
+            }
+        } else {
+            button(mut v, "signin", "Sign in", primary_style(t), .Hug, 32.0, Msg.Go(.SignIn))
+        }
+    }
+}
+
+priv fn hint(mut v: ui.View<Msg>, key: str, cap: str, label: str, t: Tok) {
+    v.row(key, ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+        kbd(mut v, "k", cap, t)
+        txt(mut v, "l", label, 12.0, ui.FACE_REGULAR, t.text3)
+    }
+}
+
+/// Hint bar at the foot of every screen.
+priv fn hint_bar(t: Tok, mut v: ui.View<Msg>) {
+    v.rect("hint-rule", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(t.border) }) })
+    v.row("hints", ui.Box { h: .Fixed(32.0), gap: 16.0, align: .Center, pad: ui.Insets.xy(24.0, 0.0) }) { mut v =>
+        hint(mut v, "a", "Enter", "Select", t)
+        hint(mut v, "tab", "Tab", "Next", t)
+        hint(mut v, "y", "${mod_key()} K", "Search", t)
+        hint(mut v, "lb", "${mod_key()} 1-4", "Switch view", t)
+        hint(mut v, "b", "Esc", "Back", t)
+    }
+}
+
+/// Scrim plus a centred tray. Blood places overlays by layout, so menus and dialogs open as
+/// centred sheets.
+priv fn sheet_open(s: State) -> bool { s.menu_open || s.crash_open || s.account_open }
+
+priv fn action_sheet(s: State, t: Tok, mut v: ui.View<Msg>) {
+    let i = s.menu_game
+    let g = s.eng.games[i]
+    v.col("sheet", ui.Box { w: .Fixed(300.0), gap: 6.0, style: v.style(ui.Style { shadow_blur: 40.0, shadow_dy: 16.0, shadow_alpha: 0.16, ..tray_style(t) }) }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(40.0), gap: 10.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+            game_tile(mut v, "tile", g, i, 24.0)
+            txt(mut v, "t", g.title, 14.0, ui.FACE_MEDIUM, t.text)
+            v.space()
+            icon_button(mut v, "close", .Close, true, t, Msg.CloseLayer)
+        }
+        v.col("panel", ui.Box { gap: 2.0, style: v.style(ui.Style { pad: ui.Insets.all(6.0), ..card_style(t) }) }) { mut v =>
+            menu_item(mut v, "open", "Open game page", false, t, Msg.Open(i))
+            if g.state is .NotInstalled {
+                menu_item(mut v, "install", "Install", false, t, Msg.Act(i))
+            } else {
+                menu_item(mut v, "verify", if g.state is .Corrupted { "Repair files" } else { "Verify files" }, false, t, Msg.Verify(i))
+                menu_item(mut v, "chan", if g.channel == "beta" { "Switch to main channel" } else { "Switch to beta channel" }, false, t, Msg.Channel(i, if g.channel == "beta" { 0 } else { 1 }))
+                menu_item(mut v, "uninstall", "Uninstall", true, t, Msg.Uninstall(i))
+            }
+        }
+    }
+}
+
+priv fn account_sheet(s: State, t: Tok, mut v: ui.View<Msg>) {
+    let e = s.eng
+    v.col("account", ui.Box { w: .Fixed(320.0), gap: 6.0, style: v.style(ui.Style { shadow_blur: 40.0, shadow_dy: 16.0, shadow_alpha: 0.16, ..tray_style(t) }) }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(40.0), gap: 10.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+            tile(mut v, "tile", 5, 24.0)
+            txt(mut v, "t", e.user, 14.0, ui.FACE_MEDIUM, t.text)
+            v.space()
+            icon_button(mut v, "close", .Close, true, t, Msg.CloseLayer)
+        }
+        v.col("panel", ui.Box { gap: 2.0, style: v.style(ui.Style { pad: ui.Insets.all(6.0), ..card_style(t) }) }) { mut v =>
+            menu_item(mut v, "settings", "Settings", false, t, Msg.Go(.Settings))
+            menu_item(mut v, "discord", if e.discord_linked { "Discord: linked" } else { "Discord: not linked" }, false, t, Msg.Go(.Settings))
+            menu_item(mut v, "offline", if e.offline_mode { "Offline mode: on" } else { "Offline mode: off" }, false, t, Msg.ToggleOffline)
+            menu_item(mut v, "logout", "Log out", true, t, Msg.LogOut)
+        }
+    }
+}
+
+priv fn crash_sheet(s: State, t: Tok, mut v: ui.View<Msg>) {
+    let e = s.eng
+    let g = e.games[e.crash_game]
+    v.col("crash", ui.Box { w: .Fixed(520.0), gap: 6.0, style: v.style(ui.Style { shadow_blur: 40.0, shadow_dy: 16.0, shadow_alpha: 0.16, ..tray_style(t) }) }) { mut v =>
+        tray_head(mut v, "CRASH REPORT", t.danger, "", t)
+        v.col("card", ui.Box { gap: 10.0, style: v.style(card_style(t)) }) { mut v =>
+            txt(mut v, "title", "${g.title} closed unexpectedly", 16.0, ui.FACE_MEDIUM, t.text)
+            v.row("meta", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+                txt(mut v, "code", "exit code ${e.crash_code}", 12.0, ui.FACE_TABULAR_MONO, t.text2)
+                txt(mut v, "ver", "v${g.version} · ${g.channel}", 12.0, ui.FACE_TABULAR_MONO, t.text2)
+            }
+            v.col("log", ui.Box { style: v.style(ui.Style { bg: .Some(t.sunken), radius: 10.0, pad: ui.Insets.all(12.0) }) }) { mut v =>
+                v.text_box("tail", e.crash_tail, .Fill, .Hug, v.style(text_style(12.0, ui.FACE_MONO, t.text2)))
+            }
+            para(mut v, "note", "Nothing is sent until you choose Send report. The report goes to the game's developer.", 13.0, t.text2)
+        }
+        v.row("foot", ui.Box { gap: 6.0 }) { mut v =>
+            // Sending needs the engine's HTTPS transport, which is not wired yet.
+            button_disabled(mut v, "send", "Send report", primary_style(t), .Fill, 44.0)
+            button(mut v, "close", "Close", secondary_style(t), .Fill, 44.0, Msg.CloseLayer)
+        }
+    }
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let t = tok(s.dark)
+    v.key(ui.KeyIn.Char { ch: 49u32 }, ui.Mods { cmd: true }, Msg.Go(.Home))
+    v.key(ui.KeyIn.Char { ch: 50u32 }, ui.Mods { cmd: true }, Msg.Go(.Store))
+    v.key(ui.KeyIn.Char { ch: 51u32 }, ui.Mods { cmd: true }, Msg.Go(.Library))
+    v.key(ui.KeyIn.Char { ch: 52u32 }, ui.Mods { cmd: true }, Msg.Go(.Downloads))
+    v.key(ui.KeyIn.Char { ch: 107u32 }, ui.Mods { cmd: true }, Msg.FocusSearch)
+    v.key(ui.KeyIn.Left, ui.Mods { opt: true }, Msg.Back)
+    v.key(ui.KeyIn.Escape, ui.Mods {}, if sheet_open(s) { Msg.CloseLayer } else { Msg.Back })
+    v.stack("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(t.canvas) }) }) { mut v =>
+        v.col("app", ui.Box { h: .Fill }) { mut v =>
+            titlebar(s, t, mut v)
+            v.rect("rule", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(t.border) }) })
+            v.scroll("page", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.all(24.0) }) { mut v =>
+                v.col("content", ui.Box { max_w: CONTENT_MAX, gap: 24.0 }) { mut v =>
+                    if s.work_note.len() > 0 && s.page != .Downloads {
+                        v.row("work-note", ui.Box { gap: 10.0, align: .Center, style: v.style(row_style(t)) }) { mut v =>
+                            dot(mut v, "dot", 8.0, t.info)
+                            para(mut v, "t", s.work_note, 13.0, t.text)
+                        }
+                    }
+                    if s.load_error.len() > 0 {
+                        v.row("load-error", ui.Box { gap: 10.0, align: .Center, style: v.style(row_style(t)) }) { mut v =>
+                            dot(mut v, "dot", 8.0, t.danger)
+                            txt(mut v, "t", s.load_error, 13.0, ui.FACE_REGULAR, t.text)
+                        }
+                    }
+                    match s.page {
+                        .Home => draw_home(s, t, mut v)
+                        .Store => draw_store(s, t, mut v)
+                        .Library => draw_library(s, t, mut v)
+                        .Downloads => draw_downloads(s, t, mut v)
+                        .Settings => draw_settings(s, t, mut v)
+                        .Game => draw_game(s, t, mut v)
+                        .Redeem => draw_redeem(s, t, mut v)
+                        .SignIn => draw_signin(s, t, mut v)
+                    }
+                }
+            }
+            hint_bar(t, mut v)
+        }
+        if sheet_open(s) {
+            let scrim = v.style(ui.Style { overlay: true, bg: .Some(ui.Color.from_rgb(0x000000u32, 0.24)) })
+            v.col("layer", ui.Box { h: .Fill, align: .Center, justify: .Center, style: scrim }) { mut v =>
+                if s.crash_open { crash_sheet(s, t, mut v) } else if s.account_open { account_sheet(s, t, mut v) } else { action_sheet(s, t, mut v) }
+            }
+        }
+    }
+}

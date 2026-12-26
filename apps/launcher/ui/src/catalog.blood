@@ -1,0 +1,170 @@
+/// Catalog and library from the Open Games server (`apps/server`).
+///
+/// Bodies are the server's own shapes (`apps/server/src/schema.blood`, `releases.blood`).
+/// Transport is the engine's HTTPS GET (libcurl or WinHTTP with certificate checks). Nothing
+/// here uses Blood's own TLS.
+namespace launcher
+
+/// `GET /api/games` entry.
+@derive(std.Json)
+pub struct ApiGame {
+    pub slug: str = ""
+    pub title: str = ""
+    pub developer: str = ""
+    pub description: str = ""
+    pub drm_free: bool = true
+    pub price_cents: u64 = 0
+    /// Comma-separated: `windows,macos,linux`.
+    pub os_support: str = ""
+    pub discord_invite: str = ""
+    /// The publisher's ML-DSA-65 public key in hex, empty until the developer registers one.
+    pub publisher_mldsa_pub_hex: str = ""
+    pub tags: Vec<str> = []
+    /// https image addresses, the cover first.
+    pub media: Vec<str> = []
+    /// Newest published build on the main channel, empty when there is none.
+    pub latest_version: str = ""
+    pub download_bytes: u64 = 0
+    pub installed_bytes: u64 = 0
+}
+
+/// `GET /api/me/entitlements` entry. The signed ticket stays on the server side for now.
+@derive(std.Json)
+pub struct ApiEntitlement {
+    pub game_slug: str = ""
+    pub active: bool = false
+}
+
+@derive(std.Json)
+pub struct ApiUser {
+    pub id: u64 = 0
+    pub username: str = ""
+    pub email: str = ""
+    pub discord_id: str = ""
+}
+
+/// `GET /api/games/{slug}/releases` entry, newest first.
+@derive(std.Json)
+pub struct ApiRelease {
+    pub channel: str = ""
+    pub version: str = ""
+    pub changelog: str = ""
+    pub published: bool = false
+}
+
+pub enum CatalogError {
+    /// The server could not be reached or the address is not https.
+    Unreachable
+    /// The server answered with this status.
+    Status { code: u64 }
+    /// The answer was not the expected JSON.
+    BadAnswer
+}
+
+pub fn CatalogError.text(e: CatalogError) -> str {
+    match e {
+        .Unreachable => "The Open Games server could not be reached."
+        .Status { code } => if code == 401 || code == 403 { "Sign in to see your library." } else { "The Open Games server refused the request (${code})." }
+        .BadAnswer => "The Open Games server sent an answer the launcher did not understand."
+    }
+}
+
+priv fn has_os(os_support: str, want: str) -> bool {
+    for part in os_support.split(",") { if part.trim() == want { return true } }
+    false
+}
+
+/// A server listing as the views show it. Install state starts as not installed. The
+/// publisher key is what every build of the game is verified against before it installs.
+pub fn game_of(a: ApiGame) -> Game {
+    let tags = ""
+    for i in 0..a.tags.len() {
+        if i > 0 { tags = "${tags} · " }
+        tags = "${tags}${a.tags[i]}"
+    }
+    let mb: u64 = 1000000
+    Game {
+        slug: a.slug.clone(), title: a.title.clone(), developer: a.developer.clone(), blurb: a.description.clone(), tags,
+        price_cents: a.price_cents, drm_free: a.drm_free, size_mb: a.installed_bytes / mb,
+        // With no published version known, ask the depot for whatever the channel points at.
+        version: if a.latest_version.len() > 0 { a.latest_version.clone() } else { "latest" }, owned: false, state: .NotInstalled,
+        windows: has_os(a.os_support, "windows"), macos: has_os(a.os_support, "macos"), linux: has_os(a.os_support, "linux"), updated: "",
+        publisher_pk: og_engine.install.hex_decode(a.publisher_mldsa_pub_hex) ?? [], download_mb: a.download_bytes / mb, media: a.media.clone(), discord_invite: a.discord_invite.clone(),
+    }
+}
+
+/// The newest published build on the main channel: its version and patch notes.
+pub fn latest_release(body: str) -> Option<ApiRelease> {
+    let list: Vec<ApiRelease> = try { std.json.decode<Vec<ApiRelease>>(body)? } catch { _ => return .None }
+    for r in list {
+        if r.published && r.channel == "main" { return .Some(ApiRelease { channel: r.channel.clone(), version: r.version.clone(), changelog: r.changelog.clone(), published: true }) }
+    }
+    .None
+}
+
+pub fn decode_games(body: str) -> Vec<Game> fails { CatalogError } {
+    let list: Vec<ApiGame> = try { std.json.decode<Vec<ApiGame>>(body)? } catch { _ => fail CatalogError.BadAnswer }
+    let out: Vec<Game> = []
+    for a in list { out.push(game_of(a)) }
+    out
+}
+
+pub fn decode_entitlements(body: str) -> Vec<ApiEntitlement> fails { CatalogError } {
+    try { std.json.decode<Vec<ApiEntitlement>>(body)? } catch { _ => fail CatalogError.BadAnswer }
+}
+
+/// Marks the games the account owns. Only entitlements the server reports as active count.
+pub fn mark_owned(mut games: Vec<Game>, owned: Vec<ApiEntitlement>) {
+    for i in 0..games.len() {
+        games[i].owned = false
+        for e in owned { if e.game_slug == games[i].slug && e.active { games[i].owned = true } }
+    }
+}
+
+priv fn get_text(url: str, token: str) -> str needs { og_engine.native.Http } fails { CatalogError } {
+    let mb: u64 = 1048576
+    let r = try { og_engine.http.get(url, token, 4 * mb, 0)? } catch { _ => fail CatalogError.Unreachable }
+    if r.status != 200 { fail CatalogError.Status { code: r.status } }
+    try { std.text.from_utf8_slice(r.body.view_of())? } catch { _ => fail CatalogError.BadAnswer }
+}
+
+/// Loads the catalog and, with a session token, the account's name and library.
+/// `base` is like `https://games.example`. The sample catalog is replaced only on success.
+pub fn Engine.load(mut e: Engine, base: str, token: str) needs { og_engine.native.Http } fails { CatalogError } {
+    let games = decode_games(get_text("${base}/api/games", "")?)?
+    let user = ""
+    if token.len() > 0 {
+        let me: ApiUser = try { std.json.decode<ApiUser>(get_text("${base}/api/auth/me", token)?)? } catch { _ => fail CatalogError.BadAnswer }
+        mark_owned(mut games, decode_entitlements(get_text("${base}/api/me/entitlements", token)?)?)
+        user = me.username.clone()
+        e.discord_linked = me.discord_id.len() > 0
+        // Owned games show their latest build and its patch notes.
+        for i in 0..games.len() {
+            if !games[i].owned { continue }
+            let body = try { get_text("${base}/api/games/${games[i].slug}/releases", "")? } catch { _ => "" }
+            if latest_release(body) is .Some(r) {
+                games[i].version = r.version.clone()
+                games[i].note = r.changelog.clone()
+            }
+        }
+    }
+    // Art already uploaded stays with its game across a reload.
+    for i in 0..games.len() {
+        for old in e.games {
+            if old.slug == games[i].slug && !old.art_plain.is_none() {
+                games[i].art_plain = old.art_plain
+                games[i].art_aspect = old.art_aspect
+                games[i].art_wide = old.art_wide.clone()
+            }
+        }
+    }
+    e.games = move games
+    e.q = og_engine.queue.new_queue()
+    e.user = move user
+    e.online = true
+    e.crash_code = 0
+    e.crash_game = 0
+    e.crash_tail = ""
+    e.speed_kbps = 0
+    e.server = base.clone()
+}
