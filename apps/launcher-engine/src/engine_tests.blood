@@ -794,3 +794,84 @@ test "open_url takes https pages only, in Blood and in C" {
         }
     }
 }
+
+priv fn write_og_depot(depot: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let mdir = "${depot}/manifests/kiln/main"
+    std.sys.Fs.make_dir_all(mdir)?
+    std.sys.Fs.write("${mdir}/1.0.0.json", std.bytes.of_str(og_engine.fixture.DEPOT_FIXTURE_MANIFEST))?
+    std.sys.Fs.write("${mdir}/latest.json", std.bytes.of_str(og_engine.fixture.DEPOT_FIXTURE_MANIFEST))?
+    let game_id = og_engine.fixture.DEPOT_FIXTURE_GAME_ID
+    let level_id = og_engine.fixture.DEPOT_FIXTURE_LEVEL_ID
+    std.sys.Fs.make_dir_all("${depot}/objects/${game_id[0u64..2u64]}")?
+    std.sys.Fs.make_dir_all("${depot}/objects/${level_id[0u64..2u64]}")?
+    std.sys.Fs.write("${depot}/objects/${game_id[0u64..2u64]}/${game_id}", og_engine.install.hex_decode(og_engine.fixture.DEPOT_FIXTURE_GAME_HEX) ?? [])?
+    std.sys.Fs.write("${depot}/objects/${level_id[0u64..2u64]}/${level_id}", og_engine.install.hex_decode(og_engine.fixture.DEPOT_FIXTURE_LEVEL_HEX) ?? [])?
+}
+
+priv fn og_install(depot: str, version: str, pk: [u8], root: str, data: str) -> str needs { std.sys.Host, og_engine.native.Http, og_engine.native.Ossl } {
+    let q = og_engine.queue.new_queue()
+    let src = og_engine.install.Source.LocalDir { dir: depot.clone() }
+    try { og_engine.install.run(src, "kiln", "main", version, pk, root, data, mut q)?; "ok" } catch {
+        og_engine.install.InstallError.Fetch { .. } => "fetch"
+        og_engine.install.InstallError.Untrusted { .. } => "untrusted"
+        og_engine.install.InstallError.BadChunk { .. } => "badchunk"
+        og_engine.install.InstallError.Disk { .. } => "disk"
+    }
+}
+
+priv fn og_depot_body(tmp: str) -> bool needs { std.sys.Host, og_engine.native.Http, og_engine.native.Ossl } fails { std.sys.IoError, std.Malformed } {
+    let depot = "${tmp}/depot"
+    let root = "${tmp}/games/kiln"
+    let data = "${tmp}/data"
+    write_og_depot(depot)?
+    let pk = og_engine.install.hex_decode(og_engine.fixture.DEPOT_FIXTURE_PK_HEX) ?? []
+    assert pk.len() == 1974u64
+    assert og_engine.install.raw_mldsa65_pk(pk).len() == 1952u64
+    if !og_engine.trust.pq_ready() {
+        // No ML-DSA-65 on this machine: the install must refuse and write nothing.
+        assert og_install(depot, "1.0.0", pk, root, data) == "untrusted"
+        assert !(std.sys.Fs.exists("${root}/bin/game")?)
+        return true
+    }
+    // A key that did not sign the build is refused before any file is written.
+    let wrong = pk.clone()
+    wrong[100u64] = wrong[100u64] ^ 1u8
+    assert og_install(depot, "1.0.0", wrong, root, data) == "untrusted"
+    assert !(std.sys.Fs.exists("${root}/bin/game")?)
+
+    // The real build installs: one chunk stored as-is, one Zstandard-compressed.
+    assert og_install(depot, "1.0.0", pk, root, data) == "ok"
+    assert std.sys.Fs.read_text("${root}/bin/game")? == "#!/bin/sh\necho kiln\n"
+    let level = std.sys.Fs.read_text("${root}/data/level.txt")?
+    assert level.len() == 3004u64 && level.starts_with("clay clay ") && level.ends_with("clay end\n")
+    let .Some(inst) = og_engine.install.installed(data, "kiln") else { return false }
+    assert inst.version == "1.0.0"
+    assert og_engine.install.verify(root, inst).is_empty()
+
+    // "latest" resolves to the same build.
+    assert og_install(depot, "latest", pk, "${tmp}/games/kiln2", "${tmp}/data2") == "ok"
+
+    // Damage on disk is found and repaired from the compressed chunk.
+    og_engine.store.write_chunk(root, "data/level.txt", 0u64, std.bytes.of_str("?????"), false)?
+    assert og_engine.install.verify(root, inst).len() == 1u64
+    let src = og_engine.install.Source.LocalDir { dir: depot.clone() }
+    let fixed = try { og_engine.install.repair(src, root, inst, 0u64)? } catch { _ => 99u64 }
+    assert fixed == 1u64
+    assert og_engine.install.verify(root, inst).is_empty()
+
+    // A swapped stored chunk is caught by the plain SHA-256 check.
+    let level_id = og_engine.fixture.DEPOT_FIXTURE_LEVEL_ID
+    std.sys.Fs.write("${depot}/objects/${level_id[0u64..2u64]}/${level_id}", og_engine.install.hex_decode(og_engine.fixture.DEPOT_FIXTURE_GAME_HEX) ?? [])?
+    assert og_install(depot, "1.0.0", pk, "${tmp}/games/kiln3", "${tmp}/data3") == "badchunk"
+    true
+}
+
+test "install a build pushed by the og tool: real manifest, key and compressed chunks" {
+    provide { std.sys.Host, og_engine.native.Http, og_engine.native.Ossl } {
+        let tmp = std.r#test.TempDir.with_prefix("og-depot")?
+        let dir = tmp.path()
+        let ok = try { og_depot_body(dir)? } catch { _ => false }
+        tmp.close_quiet()
+        assert ok
+    }
+}

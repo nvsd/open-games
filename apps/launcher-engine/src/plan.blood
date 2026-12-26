@@ -1,9 +1,9 @@
 namespace og_engine.plan
 
 // Pure planning for installs, delta updates, resume and repair.
-// STAND-IN TYPES: Manifest/FileEntry/ChunkRef mirror what pkg/depot is expected
-// to provide (content-addressed FastCDC chunks). Swap for depot's types when
-// that package is available. Nothing here trusts a manifest: callers must pass
+// Manifest/FileEntry/ChunkRef are the engine's working form of a build. A signed
+// pkg/depot manifest is converted into them by og_engine.install.open_manifest:
+// `id` is the chunk's plain SHA-256 and `len` its raw length. Nothing here trusts a manifest: callers must pass
 // og_engine.trust first.
 
 @derive(Eq, std.Json)
@@ -13,6 +13,17 @@ pub struct ChunkRef {
     /// Offset of this chunk inside its file.
     pub offset: u64
     pub len: u64
+    /// pkg/depot builds: the id the chunk is stored and fetched under, its stored
+    /// length, and whether the stored body is Zstandard-compressed. Empty and 0 mean
+    /// the chunk is stored as-is under `id`.
+    pub stored_id: str = ""
+    pub stored_len: u64 = 0
+    pub compressed: bool = false
+}
+
+/// An owned copy of a chunk reference, with every field.
+pub fn copy_chunk(c: ChunkRef) -> ChunkRef {
+    ChunkRef { id: c.id.clone(), offset: c.offset, len: c.len, stored_id: c.stored_id.clone(), stored_len: c.stored_len, compressed: c.compressed }
 }
 
 @derive(std.Json)
@@ -89,7 +100,7 @@ pub fn plan_update(old: Option<Manifest>, new: Manifest) -> Plan {
             } else {
                 fetch += c.len
             }
-            steps.push(Step { path: f.path.clone(), chunk: ChunkRef { id: c.id.clone(), offset: c.offset, len: c.len }, reuse: move src })
+            steps.push(Step { path: f.path.clone(), chunk: copy_chunk(c), reuse: move src })
         }
     }
     let prune: Vec<str> = []
@@ -159,7 +170,7 @@ pub fn plan_repair(m: Manifest, bad: Vec<str>) -> Plan {
         for c in f.chunks {
             if badset.contains(step_key(f.path, c.offset)) {
                 fetch += c.len
-                steps.push(Step { path: f.path.clone(), chunk: ChunkRef { id: c.id.clone(), offset: c.offset, len: c.len }, reuse: .None })
+                steps.push(Step { path: f.path.clone(), chunk: copy_chunk(c), reuse: .None })
             }
         }
     }
