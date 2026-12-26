@@ -102,3 +102,16 @@ Rules the portal keeps, each with a test:
 
 With a real API (`OG_API_URL`) the portal uses `DevApi.Offline`: the parts the server
 does not define yet show "not reported" instead of sample data. See `API-GAPS.md`.
+
+## Against the real server (`apps/server`)
+```sh
+OG_PORT=8080 ./target/og-server
+OG_API_URL=http://127.0.0.1:8080 ./target/og-web
+```
+With `OG_API_URL` set (and `OG_API_IS_MOCK` unset) the site uses `Backend.Server`
+(`src/server_backend.blood`), which speaks the shapes in `apps/server/src/schema.blood`.
+Browse, search, game page, register, sign in, claim, redeem, checkout intent, reviews and
+library work. Not yet served by the server, so shown empty or refused with a message:
+tags, media, sizes, listing edits, redeem key batches, webhook delivery log, Discord
+status and disconnect, and the extra developer portal data behind `DevApi`.
+`Backend.Remote` and `--mock-api` remain for the mock contract only.

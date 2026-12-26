@@ -1,0 +1,460 @@
+/// `Backend.Server`: the `Backend` that calls the real Open Games server (`apps/server`).
+///
+/// The JSON shapes here mirror `apps/server/src/schema.blood`, `releases.blood` and
+/// `discord.blood`. Where the server has no endpoint for something a page asks for, the
+/// call fails with 501 and a message the page shows, rather than pretending it worked.
+namespace og.web
+
+const SV_NO_EDIT: str = "This server cannot edit a listing yet. Only new listings can be saved."
+const SV_NO_BATCHES: str = "This server does not keep redeem key batches yet."
+const SV_NO_DELIVERIES: str = "This server does not keep a webhook delivery log yet."
+const SV_NO_DISCONNECT: str = "This server cannot unlink Discord yet."
+const SV_NO_DISCORD: str = "Discord sign-in is not set up on this server."
+
+@derive(std.Json)
+struct SvUser {
+    id: u64 = 0
+    username: str = ""
+    email: str = ""
+    discord_id: str = ""
+}
+
+@derive(std.Json)
+struct SvAuth {
+    token: str
+}
+
+@derive(std.Json)
+struct SvRegisterReq {
+    username: str
+    email: str
+    password: str
+}
+
+@derive(std.Json)
+struct SvGame {
+    slug: str = ""
+    title: str = ""
+    developer: str = ""
+    description: str = ""
+    drm_free: bool = true
+    price_cents: u64 = 0
+    os_support: str = ""
+    discord_invite: str = ""
+    publisher_mldsa_pub_hex: str = ""
+    owner_user_id: u64 = 0
+}
+
+@derive(std.Json)
+struct SvCreateGameReq {
+    slug: str
+    title: str
+    developer: str
+    description: str
+    drm_free: bool
+    price_cents: u64
+    os_support: str
+    discord_invite: str
+    publisher_mldsa_pub_hex: str
+}
+
+@derive(std.Json)
+struct SvRelease {
+    game_slug: str = ""
+    channel: str = ""
+    version: str = ""
+    changelog: str = ""
+    scan_status: str = ""
+    binaries_json: str = ""
+    published: bool = false
+}
+
+@derive(std.Json)
+struct SvReview {
+    game_slug: str = ""
+    user_id: u64 = 0
+    username: str = ""
+    recommended: bool = false
+    body: str = ""
+}
+
+@derive(std.Json)
+struct SvReviewReq {
+    recommended: bool
+    body: str
+}
+
+@derive(std.Json)
+struct SvEntitlement {
+    game_slug: str = ""
+    active: bool = false
+    ticket_json: str = ""
+    ticket_sig_hex: str = ""
+}
+
+@derive(std.Json)
+struct SvGameSlugReq {
+    game_slug: str
+}
+
+@derive(std.Json)
+struct SvRedeemReq {
+    code: str
+}
+
+@derive(std.Json)
+struct SvIntent {
+    id: str = ""
+    game_slug: str = ""
+    checkout_url: str = ""
+    status: str = ""
+}
+
+@derive(std.Json)
+struct SvOAuthUrl {
+    url: str = ""
+    configured: bool = false
+}
+
+@derive(std.Json)
+struct SvSync {
+    live_applied: u64 = 0
+}
+
+@derive(std.Json)
+struct SvPublisherKeyReq {
+    publisher_mldsa_pub_hex: str
+}
+
+@derive(std.Json)
+struct SvAdapterReq {
+    provider: str
+    checkout_url_template: str
+    webhook_secret: str
+}
+
+@derive(std.Json)
+struct SvDiscordConfigReq {
+    discord_guild_id: str
+    discord_owner_role_id: str
+    discord_release_webhook: str
+}
+
+@derive(std.Json)
+struct SvPublishReq {
+    changelog: str
+}
+
+/// The operating systems in the server's comma-separated `os_support`.
+priv fn sv_os_list(os_support: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in os_support.split(",") {
+        let one: str = part.trim()
+        if one.len() > 0 { out.push(one.clone()) }
+    }
+    out
+}
+
+priv fn sv_game(g: SvGame, latest_version: str) -> Game {
+    Game {
+        slug: g.slug.clone(),
+        title: g.title.clone(),
+        developer: g.developer.clone(),
+        description: g.description.clone(),
+        os: sv_os_list(g.os_support),
+        drm_mode: if g.drm_free { "DrmFree" } else { "PlatformLicense" },
+        price_cents: g.price_cents,
+        latest_version: latest_version.clone(),
+        discord_invite: g.discord_invite.clone(),
+        owner_id: g.owner_user_id,
+        publisher_key: g.publisher_mldsa_pub_hex.clone(),
+    }
+}
+
+/// The server filters by `q` and `drm_free` only, so operating system and price are
+/// applied here. No listing carries tags yet, so a tag filter matches nothing.
+priv fn sv_keep(g: Game, query: GameQuery) -> bool {
+    if query.tag.len() > 0 { return false }
+    if query.price == "free" && g.price_cents != 0 { return false }
+    if query.price == "paid" && g.price_cents == 0 { return false }
+    if query.os.len() > 0 {
+        let found: bool = false
+        for one in g.os { if one == query.os { found = true } }
+        if !found { return false }
+    }
+    true
+}
+
+/// The newest published version on the main channel, or empty. Releases arrive newest first.
+priv fn sv_latest(releases: Vec<SvRelease>) -> str {
+    for r in releases {
+        if r.published && r.channel == "main" { return r.version.clone() }
+    }
+    ""
+}
+
+priv fn sv_intent(i: SvIntent) -> CheckoutIntent {
+    let status: str = if i.status == "completed" { "active" } else if i.status == "pending" { "pending" } else { "failed" }
+    CheckoutIntent { id: i.id.clone(), slug: i.game_slug.clone(), status, checkout_url: i.checkout_url.clone() }
+}
+
+priv fn sv_releases(base: str, slug: str) -> Vec<SvRelease> needs { http.Client } fails { ApiError } {
+    get<Vec<SvRelease>>(base, "/api/games/${enc(slug)}/releases", "")?
+}
+
+priv fn sv_one_game(base: str, slug: str) -> SvGame needs { http.Client } fails { ApiError } {
+    get<SvGame>(base, "/api/games/${enc(slug)}", "")?
+}
+
+/// An owned game as the library shows it: the ticket plus the listing it belongs to.
+priv fn sv_entitlement(base: str, e: SvEntitlement) -> Entitlement needs { http.Client } fails { ApiError } {
+    let g: SvGame = sv_one_game(base, e.game_slug) catch {
+        ApiError { .. } => SvGame { slug: e.game_slug.clone(), title: e.game_slug.clone() }
+    }
+    let latest: str = try { sv_latest(sv_releases(base, e.game_slug)?) } catch { ApiError { .. } => "" }
+    Entitlement {
+        slug: e.game_slug.clone(),
+        title: g.title.clone(),
+        developer: g.developer.clone(),
+        status: if e.active { "active" } else { "revoked" },
+        drm_mode: if g.drm_free { "DrmFree" } else { "PlatformLicense" },
+        latest_version: latest,
+        ticket: e.ticket_json.clone(),
+    }
+}
+
+pub layer Backend.Server(move base: str): Backend needs { http.Client } {
+    fn health() -> str {
+        let r: http.ClientResponse = send(base, false, "/health", "", "") catch {
+            ApiError { message, .. } => return "unreachable: ${message}"
+        }
+        (std.text.from_utf8_slice(r.body.view_of()) ?? "ok").trim()
+    }
+    fn register(email: str, password: str, display_name: str) -> str fails { ApiError } {
+        let body: str = std.json.encode(SvRegisterReq { username: display_name.clone(), email: email.clone(), password: password.clone() })
+        post<SvAuth>(base, "/api/auth/register", "", body)?.token
+    }
+    fn login(email: str, password: str) -> str fails { ApiError } {
+        let body: str = std.json.encode(LoginReq { email: email.clone(), password: password.clone() })
+        post<SvAuth>(base, "/api/auth/login", "", body)?.token
+    }
+    fn logout(token: str) {
+        if !sane_token(token) { return }
+        let _ = send(base, true, "/api/auth/logout", token, "") catch {
+            ApiError { .. } => return
+        }
+    }
+    fn me(token: str) -> User fails { ApiError } {
+        let u: SvUser = get<SvUser>(base, "/api/auth/me", authed(token)?)?
+        // The server lets any account create listings, so every account may open /dev.
+        User { id: u.id, email: u.email.clone(), display_name: u.username.clone(), is_dev: true }
+    }
+    fn games(query: GameQuery) -> Vec<Game> fails { ApiError } {
+        let drm: str = if query.drm_free { "1" } else { "" }
+        let rows: Vec<SvGame> = get<Vec<SvGame>>(base, "/api/games?q=${enc(query.q)}&drm_free=${drm}", "")?
+        let out: Vec<Game> = []
+        for row in rows {
+            let g: Game = sv_game(row, "")
+            if sv_keep(g, query) { out.push(g) }
+        }
+        out
+    }
+    fn game(slug: str) -> Game fails { ApiError } {
+        let g: SvGame = sv_one_game(base, slug)?
+        let latest: str = try { sv_latest(sv_releases(base, slug)?) } catch { ApiError { .. } => "" }
+        sv_game(g, latest)
+    }
+    fn changelogs(slug: str) -> Vec<Changelog> fails { ApiError } {
+        let out: Vec<Changelog> = []
+        for r in sv_releases(base, slug)? {
+            if r.published {
+                out.push(Changelog { slug: slug.clone(), version: r.version.clone(), channel: r.channel.clone(), date: "", notes: r.changelog.clone() })
+            }
+        }
+        out
+    }
+    fn reviews(slug: str) -> Vec<Review> fails { ApiError } {
+        let out: Vec<Review> = []
+        for r in get<Vec<SvReview>>(base, "/api/games/${enc(slug)}/reviews", "")? {
+            out.push(Review { slug: slug.clone(), user_id: r.user_id, author: r.username.clone(), recommend: r.recommended, body: r.body.clone(), date: "" })
+        }
+        out
+    }
+    fn post_review(token: str, slug: str, recommend: bool, body: str) fails { ApiError } {
+        let json: str = std.json.encode(SvReviewReq { recommended: recommend, body: body.clone() })
+        let _ = send(base, true, "/api/games/${enc(slug)}/reviews", authed(token)?, json)?
+    }
+    fn entitlements(token: str) -> Vec<Entitlement> fails { ApiError } {
+        let out: Vec<Entitlement> = []
+        for e in get<Vec<SvEntitlement>>(base, "/api/me/entitlements", authed(token)?)? {
+            out.push(sv_entitlement(base, e)?)
+        }
+        out
+    }
+    fn claim_free(token: str, slug: str) fails { ApiError } {
+        let _ = send(base, true, "/api/entitlements/claim-free", authed(token)?, std.json.encode(SvGameSlugReq { game_slug: slug.clone() }))?
+    }
+    fn redeem(token: str, key: str) -> Entitlement fails { ApiError } {
+        let e: SvEntitlement = post<SvEntitlement>(base, "/api/entitlements/redeem", authed(token)?, std.json.encode(SvRedeemReq { code: key.clone() }))?
+        sv_entitlement(base, e)?
+    }
+    fn checkout_intent(token: str, slug: str) -> CheckoutIntent fails { ApiError } {
+        sv_intent(post<SvIntent>(base, "/api/checkout/intent", authed(token)?, std.json.encode(SvGameSlugReq { game_slug: slug.clone() }))?)
+    }
+    fn intent(token: str, id: str) -> CheckoutIntent fails { ApiError } {
+        sv_intent(get<SvIntent>(base, "/api/checkout/intent/${enc(id)}", authed(token)?)?)
+    }
+    fn discord(token: str) -> DiscordLink fails { ApiError } {
+        // No status endpoint: the linked Discord id is on the account. Last sync is not kept.
+        let u: SvUser = get<SvUser>(base, "/api/auth/me", authed(token)?)?
+        DiscordLink { linked: u.discord_id.len() > 0, username: u.discord_id.clone(), synced: "" }
+    }
+    fn discord_connect_url(token: str) -> str fails { ApiError } {
+        let _ = authed(token)?
+        let res: SvOAuthUrl = get<SvOAuthUrl>(base, "/api/discord/oauth-url", "")?
+        if !res.configured { fail api_err(503, SV_NO_DISCORD) }
+        res.url
+    }
+    fn discord_disconnect(token: str) fails { ApiError } {
+        let _ = authed(token)?
+        fail api_err(501, SV_NO_DISCONNECT)
+    }
+    fn discord_sync(token: str) -> str fails { ApiError } {
+        let res: SvSync = post<SvSync>(base, "/api/discord/sync-roles", authed(token)?, "")?
+        "Owner roles applied: ${res.live_applied}."
+    }
+    fn dev_games(token: str) -> Vec<Game> fails { ApiError } {
+        // No "my games" endpoint: take the catalogue and keep the ones this account owns.
+        let me: SvUser = get<SvUser>(base, "/api/auth/me", authed(token)?)?
+        let out: Vec<Game> = []
+        for row in get<Vec<SvGame>>(base, "/api/games", "")? {
+            if row.owner_user_id == me.id { out.push(sv_game(row, "")) }
+        }
+        out
+    }
+    fn dev_save_game(token: str, game: Game, create: bool) fails { ApiError } {
+        let tok: str = authed(token)?
+        if !create { fail api_err(501, SV_NO_EDIT) }
+        let os_support: str = ""
+        for one in game.os {
+            if os_support.len() > 0 { os_support.push(",") }
+            os_support.push(one)
+        }
+        let body: str = std.json.encode(SvCreateGameReq {
+            slug: game.slug.clone(),
+            title: game.title.clone(),
+            developer: game.developer.clone(),
+            description: game.description.clone(),
+            drm_free: game.drm_mode != "PlatformLicense",
+            price_cents: game.price_cents,
+            os_support,
+            discord_invite: game.discord_invite.clone(),
+            publisher_mldsa_pub_hex: game.publisher_key.clone(),
+        })
+        let _ = send(base, true, "/api/games", tok, body)?
+        if game.discord_server_id.len() > 0 && game.discord_owner_role_id.len() > 0 {
+            let cfg: str = std.json.encode(SvDiscordConfigReq { discord_guild_id: game.discord_server_id.clone(), discord_owner_role_id: game.discord_owner_role_id.clone(), discord_release_webhook: game.discord_release_webhook.clone() })
+            let _ = send(base, true, "/api/dev/games/${enc(game.slug)}/discord", tok, cfg)?
+        }
+    }
+    fn dev_set_key(token: str, slug: str, public_key: str) fails { ApiError } {
+        let body: str = std.json.encode(SvPublisherKeyReq { publisher_mldsa_pub_hex: public_key.clone() })
+        let _ = send(base, true, "/api/dev/games/${enc(slug)}/publisher-key", authed(token)?, body)?
+    }
+    fn dev_set_webhook(token: str, slug: str, url_template: str, secret: str) fails { ApiError } {
+        let body: str = std.json.encode(SvAdapterReq { provider: "external", checkout_url_template: url_template.clone(), webhook_secret: secret.clone() })
+        let _ = send(base, true, "/api/dev/games/${enc(slug)}/webhooks", authed(token)?, body)?
+    }
+    fn dev_builds(token: str, slug: str) -> Vec<Build> fails { ApiError } {
+        let _ = authed(token)?
+        let out: Vec<Build> = []
+        for r in sv_releases(base, slug)? {
+            // The server stores a manifest only after its ML-DSA-65 signature verified
+            // against the registered publisher key, so every listed release is verified.
+            out.push(Build { slug: slug.clone(), channel: r.channel.clone(), version: r.version.clone(), uploaded: "", size_bytes: 0, binfmt: r.binaries_json.clone(), signature: "verified", scan: r.scan_status.clone(), published: r.published, changelog: r.changelog.clone() })
+        }
+        out
+    }
+    fn dev_publish(token: str, slug: str, channel: str, version: str, changelog: str) fails { ApiError } {
+        let body: str = std.json.encode(SvPublishReq { changelog: changelog.clone() })
+        let _ = send(base, true, "/api/dev/games/${enc(slug)}/releases/${enc(channel)}/${enc(version)}/publish", authed(token)?, body)?
+    }
+    fn dev_key_batches(token: str, slug: str) -> Vec<KeyBatch> fails { ApiError } {
+        let _ = authed(token)?
+        []
+    }
+    fn dev_create_keys(token: str, slug: str, count: u64) -> KeyBatch fails { ApiError } {
+        // The server would hand the keys back once with no batch to export later, so
+        // generating here would lose them. Refuse until the server keeps batches.
+        let _ = authed(token)?
+        fail api_err(501, SV_NO_BATCHES)
+    }
+    fn dev_export_keys(token: str, slug: str, batch: u64) -> Vec<str> fails { ApiError } {
+        let _ = authed(token)?
+        fail api_err(501, SV_NO_BATCHES)
+    }
+    fn dev_revoke_batch(token: str, slug: str, batch: u64) fails { ApiError } {
+        let _ = authed(token)?
+        fail api_err(501, SV_NO_BATCHES)
+    }
+    fn dev_deliveries(token: str, slug: str) -> Vec<WebhookDelivery> fails { ApiError } {
+        let _ = authed(token)?
+        fail api_err(501, SV_NO_DELIVERIES)
+    }
+    fn mock_settle(id: str, paid: bool) fails { ApiError } {
+        fail api_err(404, "Not available on a real server.")
+    }
+}
+
+test "server backend: catalogue rows become games and filters apply here" {
+    provide { http.Client.Stub(.empty()), Backend.Server("http://api.test") } {
+        http.ClientStubCtrl.on_get("/api/games", 200, r#"[{"id":2,"slug":"paid","title":"Paid","developer":"D","description":"","drm_free":false,"price_cents":999,"os_support":"windows","discord_invite":"","publisher_mldsa_pub_hex":"","owner_user_id":7},{"id":1,"slug":"kiln","title":"Kiln","developer":"D","description":"d","drm_free":true,"price_cents":0,"os_support":"windows, linux","discord_invite":"","publisher_mldsa_pub_hex":"ab","owner_user_id":7}]"#)
+        let all: Vec<Game> = Backend.games(GameQuery {})?
+        assert all.len() == 2
+        assert all[0].drm_mode == "PlatformLicense"
+        assert all[1].os.len() == 2 && all[1].os[1] == "linux"
+        let free: Vec<Game> = Backend.games(GameQuery { price: "free" })?
+        assert free.len() == 1 && free[0].slug == "kiln"
+        let linux: Vec<Game> = Backend.games(GameQuery { os: "linux" })?
+        assert linux.len() == 1 && linux[0].slug == "kiln"
+        assert Backend.games(GameQuery { tag: "roguelike" })?.len() == 0
+    }
+}
+
+test "server backend: game page data, errors and unsupported calls" {
+    provide { http.Client.Stub(.empty()), Backend.Server("http://api.test") } {
+        http.ClientStubCtrl.on_get("/api/games/kiln", 200, r#"{"id":1,"slug":"kiln","title":"Kiln","developer":"D","description":"d","drm_free":true,"price_cents":0,"os_support":"windows,macos,linux","discord_invite":"","publisher_mldsa_pub_hex":"","owner_user_id":1}"#)
+        http.ClientStubCtrl.on_get("/api/games/kiln/releases", 200, r#"[{"id":3,"game_slug":"kiln","channel":"main","version":"1.2.0","changelog":"","scan_status":"pending","scan_summary":"","binaries_json":"[]","published":false},{"id":2,"game_slug":"kiln","channel":"main","version":"1.1.0","changelog":"Fixes","scan_status":"clean","scan_summary":"","binaries_json":"[]","published":true}]"#)
+        assert Backend.game("kiln")?.latest_version == "1.1.0"
+        let logs: Vec<Changelog> = Backend.changelogs("kiln")?
+        assert logs.len() == 1 && logs[0].notes == "Fixes"
+        let builds: Vec<Build> = Backend.dev_builds("tok-1", "kiln")?
+        assert builds.len() == 2 && builds[0].scan == "pending" && !builds[0].published
+        http.ClientStubCtrl.on_get("/api/games/nope", 404, r#"{"code":"not_found","message":"game not found"}"#)
+        let missing: str = try { Backend.game("nope")?.title } catch { ApiError { message, .. } => message }
+        assert missing == "game not found"
+        let edit: u16 = try { Backend.dev_save_game("tok-1", Game { slug: "kiln" }, false)?; 200u16 } catch { ApiError { status, .. } => status }
+        assert edit == 501
+        let keys: u16 = try { let _ = Backend.dev_create_keys("tok-1", "kiln", 5)?; 200u16 } catch { ApiError { status, .. } => status }
+        assert keys == 501
+    }
+}
+
+test "server backend: account, library and checkout shapes" {
+    provide { http.Client.Stub(.empty()), Backend.Server("http://api.test") } {
+        http.ClientStubCtrl.on_get("/api/auth/me", 200, r#"{"id":4,"username":"pat","email":"p@example.com","discord_id":"","device_kem_pub_hex":""}"#)
+        let me: User = Backend.me("tok-1")?
+        assert me.display_name == "pat" && me.id == 4
+        assert !Backend.discord("tok-1")?.linked
+        http.ClientStubCtrl.on_get("/api/me/entitlements", 200, r#"[{"id":1,"game_slug":"kiln","user_id":4,"rail":"free","external_ref":"","active":true,"issued_at":1,"ticket_json":"{}","ticket_sig_hex":"aa"}]"#)
+        http.ClientStubCtrl.on_get("/api/games/kiln", 200, r#"{"id":1,"slug":"kiln","title":"Kiln","developer":"D","description":"d","drm_free":true,"price_cents":0,"os_support":"windows","discord_invite":"","publisher_mldsa_pub_hex":"","owner_user_id":1}"#)
+        http.ClientStubCtrl.on_get("/api/games/kiln/releases", 200, "[]")
+        let lib: Vec<Entitlement> = Backend.entitlements("tok-1")?
+        assert lib.len() == 1 && lib[0].title == "Kiln" && lib[0].status == "active"
+        http.ClientStubCtrl.on_get("/api/checkout/intent/abc", 200, r#"{"id":"abc","game_slug":"kiln","user_id":4,"provider":"external","checkout_url":"https://pay.example/abc","status":"completed","external_ref":"x"}"#)
+        assert Backend.intent("tok-1", "abc")?.status == "active"
+        http.ClientStubCtrl.on_get("/api/discord/oauth-url", 200, r#"{"url":"https://discord.com/x","configured":false}"#)
+        let connect: u16 = try { let _ = Backend.discord_connect_url("tok-1")?; 200u16 } catch { ApiError { status, .. } => status }
+        assert connect == 503
+    }
+}

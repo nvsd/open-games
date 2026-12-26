@@ -69,8 +69,14 @@ pub fn main() -> u8 {
             return 3u8
         }
         let fetch: http.ClientFetchConfig = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
-        provide { http.DnsLookup, http.ClientFetch(fetch), Backend.Remote(move api), DevApi.Offline, Site(move cfg) } {
-            std.sys.Stdio.eprintln("Open Games web client (API over HTTP) on http://127.0.0.1:${port}")
+        if cfg.mock {
+            return provide { http.DnsLookup, http.ClientFetch(fetch), Backend.Remote(move api), DevApi.Offline, Site(move cfg) } {
+                std.sys.Stdio.eprintln("Open Games web client (mock API over HTTP) on http://127.0.0.1:${port}")
+                serve_app(port)
+            }
+        }
+        provide { http.DnsLookup, http.ClientFetch(fetch), Backend.Server(move api), DevApi.Offline, Site(move cfg) } {
+            std.sys.Stdio.eprintln("Open Games web client (real server API) on http://127.0.0.1:${port}")
             serve_app(port)
         }
     }
